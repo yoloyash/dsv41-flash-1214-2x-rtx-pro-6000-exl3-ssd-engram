@@ -7,17 +7,17 @@ forking vLLM files or colliding with release.env's model_state_skip.py mount.
 from __future__ import annotations
 
 import __future__
+import functools
 import importlib.abc
 import inspect
 import os
 import statistics as _st
 import sys
 import textwrap
+import threading
 import time
 import typing
 from itertools import islice
-
-
 def _say(msg: str) -> None:
     print(f"[engram-ssd] pid {os.getpid()} {msg}", file=sys.stderr, flush=True)
 
@@ -68,6 +68,7 @@ def _patch_engram(m) -> None:
     # 2. Engram: attach SsdEngramTable, prestage helpers, and deferred-wait hook.
     E = m.Engram
     E._pending = None
+    E._n133_ready = None
     orig_e_init = E.__init__
     e_sig = inspect.signature(orig_e_init)
 
@@ -77,6 +78,7 @@ def _patch_engram(m) -> None:
         layout = bound.arguments["layout"]
         layer_hash_index = bound.arguments["layer_hash_index"]
         self._pending = None
+        self._n133_ready = None
         self.ssd_table = engram_ssd.SsdEngramTable(
             self.embed_tokens,
             layout.layer_ids[layer_hash_index],
@@ -85,6 +87,7 @@ def _patch_engram(m) -> None:
             layer_hash_index=layer_hash_index,
             num_engram_layers=len(layout.layer_ids),
         )
+
     def prestage_start(self, hash_ids, lazy: bool = False):
         assert self.ssd_table is not None
         return self.ssd_table.start(hash_ids, lazy)
@@ -113,16 +116,100 @@ def _patch_engram(m) -> None:
         self.prestage_finish(state)
         then(time.perf_counter() - t0)
 
+    def _finish_deferred_n133(self):
+        state, then = self._pending
+        self._pending = None
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("engram prestage: deferred n133 reached a CUDA graph capture")
+        t0 = time.perf_counter()
+        check_meta = self.ssd_table.finish_packed_n133(state, self.staged_rows)
+        then(time.perf_counter() - t0)
+        return check_meta
+
     def prestage_prefetch(self, hash_ids) -> int:
         assert self.ssd_table is not None
         return self.ssd_table.prefetch(hash_ids)
 
     orig_ready_rows = E._ready_rows
+    orig_embed = E.embed
 
     def _ready_rows(self, num_tokens: int):
         if self._pending is not None:
             self._finish_deferred()
+            return orig_ready_rows(self, num_tokens)
+        if self.ssd_table.async_decode_ready(num_tokens):
+            self.ssd_table.emit_async_dequant(num_tokens, self.staged_rows)
+            return orig_ready_rows(self, num_tokens)
         return orig_ready_rows(self, num_tokens)
+
+    _n133_seen: set[tuple[int, int]] = set()
+
+    def _get_n133_ar(engram, num_tokens: int):
+        if (
+            os.environ.get("DSV41_ENGRAM_SSD_N133", "1") != "1"
+            or not (4096 <= num_tokens <= 16384)
+            or engram.use_sequence_parallel
+            or engram._batch is not None
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        emb = engram.embed_tokens
+        rows = engram.staged_rows
+        if (
+            emb.dp_size != 1
+            or emb.tp_size != 2
+            or emb.n_hash_cols != 24
+            or emb.part_n_hash_cols != 12
+            or emb.dim != 256
+            or emb.block_size != 32
+            or rows.dtype != torch.bfloat16
+            or not rows.is_contiguous()
+            or rows.shape[1:] != (12, 256)
+            or rows.shape[0] < num_tokens
+        ):
+            return None
+        from vllm.distributed import get_tp_group
+
+        tp = get_tp_group()
+        ar = getattr(getattr(tp, "device_communicator", None), "_fp8ar", None)
+        if (
+            ar is None
+            or getattr(ar, "_exchange133", None) is None
+            or not ar.enabled
+            or ar.device != rows.device
+            or ar.rank * 12 != emb.head_start
+            or not getattr(ar, "_n66", None)
+            or ar.cfg.cap_elems != 16384 * 5120
+            or ar.cfg.check
+            or ar.cfg.dump
+        ):
+            return None
+        return ar
+
+    def _embed(self, hash_ids):
+        ready = self._n133_ready
+        if ready is not None:
+            self._n133_ready = None
+            if ready[0] == hash_ids.shape[0]:
+                return ready[1]
+        n = hash_ids.shape[0]
+        if self._pending is not None:
+            ar = _get_n133_ar(self, n)
+            if ar is not None:
+                import gather133
+
+                check_meta = self._finish_deferred_n133()
+                out = gather133.exchange(ar, self.staged_rows[:n], phase=0)
+                key = (ar.rank, self.ssd_table.layer_id)
+                if key not in _n133_seen:
+                    _n133_seen.add(key)
+                    _say(f"n133 packed P2P exchange active: rank={ar.rank} layer={self.ssd_table.layer_id} tokens={n} early=False")
+                if check_meta is not None:
+                    emb = self.embed_tokens
+                    local_out = out[:, emb.head_start : emb.head_start + self.ssd_table.local_heads, :].contiguous()
+                    self.ssd_table._check(check_meta[0], check_meta[1], local_out)
+                return out
+        return orig_embed(self, hash_ids)
 
     E.__init__ = _e_init
     E.prestage_start = prestage_start
@@ -130,10 +217,13 @@ def _patch_engram(m) -> None:
     E.prestage_finish = prestage_finish
     E.prestage_defer = prestage_defer
     E._finish_deferred = _finish_deferred
+    E._finish_deferred_n133 = _finish_deferred_n133
     E.prestage_prefetch = prestage_prefetch
     E._ready_rows = _ready_rows
-    _say("patched common.engram (loader skip + SsdEngramTable)")
-
+    E.embed = _embed
+    E._get_n133_ar = staticmethod(_get_n133_ar)
+    E._n133_seen = _n133_seen
+    _say("patched common.engram (loader skip + SsdEngramTable + async decode + n133)")
 
 class _PrestageStats:
     """Per-step Engram prestage timing, logged every DSV41_ENGRAM_SSD_LOG_EVERY steps."""
@@ -145,6 +235,7 @@ class _PrestageStats:
         self.waits: dict[int, list[float]] = {}
         self.checked = 0
         self.cpu_hashed_steps = 0
+        self.async_decode_steps = 0
         self._last_io: dict[int, dict[str, int]] = {}
 
     def wait(self, layer: int, seconds: float) -> None:
@@ -158,10 +249,13 @@ class _PrestageStats:
         prefetched: int = 0,
         engrams: list | None = None,
         cpu_hashed: bool = False,
+        async_decode: bool = False,
     ) -> None:
         self.rows.append((tokens, hash_s, stage_s, prefetched))
         if cpu_hashed:
             self.cpu_hashed_steps += 1
+        if async_decode:
+            self.async_decode_steps += 1
         if len(self.rows) < self.every:
             return
 
@@ -205,10 +299,11 @@ class _PrestageStats:
                 )
         io_str = (" | " + " ".join(io_parts)) if io_parts else ""
         self._logger.info(
-            "engram prestage %d steps (cpu_hash=%d), mean tokens %.1f: hash+sync p50 %.2f p99 %.2f ms, "
+            "engram prestage %d steps (cpu_hash=%d async=%d), mean tokens %.1f: hash+sync p50 %.2f p99 %.2f ms, "
             "row gather+stage p50 %.2f p99 %.2f ms, prefetched tokens %d, hash checks %d%s%s",
             len(self.rows),
             self.cpu_hashed_steps,
+            self.async_decode_steps,
             _st.mean(r[0] for r in self.rows),
             ms(1, 0.5),
             ms(1, 0.99),
@@ -222,7 +317,7 @@ class _PrestageStats:
         self.rows.clear()
         self.waits.clear()
         self.cpu_hashed_steps = 0
-
+        self.async_decode_steps = 0
 def _patch_model(m) -> None:
     import torch
     import engram_ssd
@@ -308,7 +403,33 @@ def _patch_model(m) -> None:
             self._prefetch_l1_only = (
                 os.environ.get("DSV41_ENGRAM_SSD_PREFETCH_L1_ONLY", "1") == "1"
             )
-
+            self._async_max_tokens = int(os.environ.get("DSV41_ENGRAM_SSD_ASYNC_MAX_TOKENS", "511"))
+            if self._defer_min_tokens is not None:
+                self._async_max_tokens = min(self._async_max_tokens, self._defer_min_tokens - 1)
+            self._async_decode_enabled = False
+            self._hashes_ring: torch.Tensor | None = None
+            self._hash_seq_flag: torch.Tensor | None = None
+            self._hash_seq_flag_dev: int = 0
+            self._hash_seq: int = 0
+            if (
+                os.environ.get("DSV41_ENGRAM_SSD_ASYNC_DECODE", "1") == "1"
+                and self._async_max_tokens > 0
+                and dev.type == "cuda"
+                and engram_ssd._cuda_memops()
+            ):
+                try:
+                    self._hashes_ring = torch.empty(
+                        (8, self._async_max_tokens, n_layers, n_hash_cols),
+                        dtype=torch.int32,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    self._hash_seq_flag = torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True)
+                    self._hash_seq_flag_dev = engram_ssd.host_flag_dev_ptr(self._hash_seq_flag, dev)
+                    self._async_decode_enabled = True
+                except Exception as e:
+                    m.logger.warning("Engram SSD: async decode ring init failed (%s)", e)
+                    self._async_decode_enabled = False
     def cpu_hash_spans(
         self,
         spans: list[tuple[torch.Tensor, int, int]],
@@ -356,8 +477,72 @@ def _patch_model(m) -> None:
             self.engram_prestage_dummy(num_tokens)
             return
         check = engram_ssd.engram_ssd_check_enabled()
+        engrams = [
+            layer.engram
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+            if getattr(layer, "engram", None) is not None
+        ]
+        if any(e._pending is not None for e in engrams):
+            raise RuntimeError(
+                "engram prestage: the previous step's deferred rows were never staged"
+            )
+        defer = self._defer_min_tokens is not None and num_tokens >= self._defer_min_tokens
+        use_async_decode = (
+            not defer
+            and self._async_decode_enabled
+            and 0 < num_tokens <= self._async_max_tokens
+            and bool(engrams)
+            and all(e.ssd_table.async_decode_ready(num_tokens) for e in engrams)
+        )
         t0 = time.perf_counter()
         cpu_hashed = False
+        if use_async_decode:
+            assert self._hashes_ring is not None and self._hash_seq_flag is not None
+            seq = (self._hash_seq + 1) & 0xFFFFFFFF
+            if seq == 0:
+                seq = 1
+            self._hash_seq = seq
+            slot = seq & 7
+            ring_slot = self._hashes_ring[slot, :num_tokens]
+            st = torch.cuda.current_stream(input_ids.device)
+            stream_ptr = int(st.cuda_stream)
+            if cpu_step_spans is not None and self._cpu_hash_enabled:
+                hashes_cpu = self.cpu_hash_spans(cpu_step_spans, self._hashes_ring[slot])
+                cpu_hashed = True
+                if check:
+                    self.prestaged_hashes[:num_tokens].copy_(hashes_cpu, non_blocking=True)
+            else:
+                hashes = self.engram_hash(
+                    input_ids,
+                    positions,
+                    query_start_loc,
+                    m.image_sentinel_mask(input_ids),
+                    lookback_token_ids,
+                    m.image_sentinel_mask(lookback_token_ids),
+                    self._prestage_dummy_slot_mapping,
+                    self._prestage_dummy_block_table,
+                )
+                if check:
+                    self.prestaged_hashes[:num_tokens].copy_(hashes)
+                ring_slot.copy_(hashes, non_blocking=True)
+            t1 = time.perf_counter()
+            for e in engrams:
+                layer_hashes = ring_slot[:, e.layer_hash_index]
+                e.ssd_table.start_async(
+                    layer_hashes,
+                    self._hash_seq_flag,
+                    seq,
+                    stream_ptr,
+                    check_hashes=layer_hashes if check else None,
+                )
+            engram_ssd.stream_write_u32(stream_ptr, self._hash_seq_flag_dev, seq)
+            t2 = time.perf_counter()
+            self.prestaged_tokens = num_tokens
+            self._prestage_stats.record(
+                num_tokens, t1 - t0, t2 - t1, 0, engrams=engrams, cpu_hashed=cpu_hashed, async_decode=True
+            )
+            return
+
         if cpu_step_spans is not None and self._cpu_hash_enabled:
             hashes_cpu = self.cpu_hash_spans(cpu_step_spans, self._hashes_cpu_buf)
             cpu_hashed = True
@@ -379,16 +564,6 @@ def _patch_model(m) -> None:
             hashes_cpu = self._hashes_cpu_buf[:num_tokens]
             hashes_cpu.copy_(hashes, non_blocking=False)
         t1 = time.perf_counter()
-        engrams = [
-            layer.engram
-            for layer in islice(self.layers, self.start_layer, self.end_layer)
-            if getattr(layer, "engram", None) is not None
-        ]
-        if any(e._pending is not None for e in engrams):
-            raise RuntimeError(
-                "engram prestage: the previous step's deferred rows were never staged"
-            )
-        defer = self._defer_min_tokens is not None and num_tokens >= self._defer_min_tokens
         states = [
             e.prestage_start(hashes_cpu[:, e.layer_hash_index], lazy=defer and i > 0)
             for i, e in enumerate(engrams)
@@ -451,6 +626,10 @@ def _patch_model(m) -> None:
     def engram_prestage_dummy(self, num_tokens: int) -> None:
         assert self.prestaged_hashes is not None
         self.prestaged_hashes[:num_tokens].fill_(DEAD_ID)
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            e = getattr(layer, "engram", None)
+            if e is not None and getattr(e, "ssd_table", None) is not None:
+                e.ssd_table.prepare_dummy_async(num_tokens)
         self.prestaged_tokens = num_tokens
 
     def _check_engram_prestage(
@@ -548,7 +727,85 @@ def _patch_model(m) -> None:
     C.engram_prestage_dummy = engram_prestage_dummy
     C._check_engram_prestage = _check_engram_prestage
     C.forward = ns["forward"]
-    _say("patched nvidia.model (prestage + forward branch)")
+
+    # Overlap n133 packed int4 P2P transfer with mhc_post_tilelang on eager prefill layers
+    # (matches diffbot's gather133.wrap_post protocol).
+    if hasattr(m, "mhc_post_tilelang") and hasattr(m, "DeepseekV4DecoderLayer"):
+        _n133_local = threading.local()
+        orig_post = m.mhc_post_tilelang
+        orig_layer_fwd = m.DeepseekV4DecoderLayer.forward
+
+        @functools.wraps(orig_layer_fwd)
+        def _layer_fwd_n133(obj, x, *args, **kwargs):
+            e = getattr(obj, "engram", None)
+            if (
+                e is None
+                or e._pending is None
+                or not isinstance(x, torch.Tensor)
+                or not (4096 <= x.shape[0] <= 16384)
+            ):
+                return orig_layer_fwd(obj, x, *args, **kwargs)
+            prior = getattr(_n133_local, "layer", None)
+            _n133_local.layer = e
+            try:
+                return orig_layer_fwd(obj, x, *args, **kwargs)
+            finally:
+                _n133_local.layer = prior
+                e._n133_ready = None
+
+        @functools.wraps(orig_post)
+        def _mhc_post_n133(x, *args, **kwargs):
+            e = getattr(_n133_local, "layer", None)
+            if (
+                e is None
+                or e._pending is None
+                or e._n133_ready is not None
+                or not isinstance(x, torch.Tensor)
+            ):
+                return orig_post(x, *args, **kwargs)
+            n = x.shape[0]
+            state = e._pending[0]
+            if state is None or state[1] != n:
+                return orig_post(x, *args, **kwargs)
+            ar = e._get_n133_ar(e, n)
+            if ar is None:
+                return orig_post(x, *args, **kwargs)
+            import gather133
+
+            check_meta = e._finish_deferred_n133()
+            t = e.staged_rows[:n]
+            st = torch.cuda.current_stream(x.device)
+            if not hasattr(ar, "_side133"):
+                ar._side133 = torch.cuda.Stream(device=x.device)
+            side = ar._side133
+            if ar._last_stream is not None and st != ar._last_stream:
+                st.wait_event(ar._ev)
+            t.record_stream(st)
+            t.record_stream(side)
+            gather133.call(ar, t, t, st, 1)
+            side.wait_stream(st)
+            gather133.call(ar, t, t, side, 2)
+            out = orig_post(x, *args, **kwargs)
+            st.wait_stream(side)
+            result = gather133.exchange(ar, t, 3)
+            key = (ar.rank, e.ssd_table.layer_id)
+            if key not in e._n133_seen:
+                e._n133_seen.add(key)
+                _say(
+                    f"n133 packed P2P exchange active: rank={ar.rank} "
+                    f"layer={e.ssd_table.layer_id} tokens={n} early=True"
+                )
+            if check_meta is not None:
+                emb = e.embed_tokens
+                local_out = result[:, emb.head_start : emb.head_start + e.ssd_table.local_heads, :].contiguous()
+                e.ssd_table._check(check_meta[0], check_meta[1], local_out)
+            e._n133_ready = (n, result)
+            return out
+
+        m.mhc_post_tilelang = _mhc_post_n133
+        m.DeepseekV4DecoderLayer.forward = _layer_fwd_n133
+
+    _say("patched nvidia.model (prestage + forward branch + async decode + n133 post-overlap)")
 
 
 def _patch_model_state(m) -> None:

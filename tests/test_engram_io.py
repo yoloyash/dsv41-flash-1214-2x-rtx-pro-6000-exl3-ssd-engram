@@ -325,8 +325,159 @@ def test_cpu_hash_parity_vs_triton(ext) -> None:
           f"16,384 tokens CPU hash = {dt_ms:.2f} ms ({dt_ms*1e6/16384:.1f} ns/tok)", flush=True)
 
 
+def test_cudagraph_async_decode_overlap(ext) -> None:
+    """Stress-test zero-sync GPU-triggered CUDA-graph async decode (cuStreamWaitValue32_v2 +
+    direct UVA _engram_lookup_int4_kernel + dead-row 0x88/0x00 neutrality for n133)."""
+    if not torch.cuda.is_available():
+        print("SKIP: CUDA unavailable for CUDA-graph async decode test")
+        return
+
+    import sys
+    for cand in ("/engram_ssd", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "overlay")):
+        if os.path.isdir(cand) and cand not in sys.path:
+            sys.path.insert(0, cand)
+    import engram_ssd
+    from vllm.models.deepseek_v41.common.engram import (
+        _engram_lookup_int4_kernel,
+        get_accelerator_view_from_cpu_tensor,
+    )
+    from vllm.triton_utils import triton
+
+    dev = torch.device("cuda", 0)
+    torch.cuda.set_device(dev)
+
+    n_rows, w_rb, s_rb = 4096, 128, 16
+    vocab_start, vocab_end = 100, 3900
+    local_heads, total_heads, head_start = 12, 24, 12
+    dim, block = 256, 32
+    T = 24  # 4-stream decode with DSpark k=5
+    n = T * local_heads
+
+    g = torch.Generator().manual_seed(2026)
+    w_ref = torch.randint(0, 256, (n_rows, w_rb), generator=g, dtype=torch.uint8)
+    s_f16 = (torch.randn(n_rows, s_rb // 2, generator=g) * 0.25).to(torch.float16)
+    s_ref = s_f16.view(torch.uint8).contiguous()
+    s_res = s_ref[vocab_start:vocab_end].contiguous()
+
+    with tempfile.TemporaryDirectory(prefix="engram_cg_") as td:
+        w_path = os.path.join(td, "w.bin")
+        s_path = os.path.join(td, "s.bin")
+        with open(w_path, "wb") as f:
+            f.write(bytes(384))
+            f.write(w_ref.numpy().tobytes())
+        with open(s_path, "wb") as f:
+            f.write(bytes(192))
+            f.write(s_ref.numpy().tobytes())
+
+        # Small cache (~1 MiB) so cold misses + evictions + warm hits all happen under graph replay!
+        h = ext.create_table(
+            w_path, 384, w_rb, n_rows,
+            s_path, 192, s_rb, n_rows,
+            s_res, head_start, local_heads, total_heads,
+            vocab_start, vocab_end,
+            256 * 1024, 64, 40000, 0, True,
+        )
+
+        w_host = torch.empty((n, w_rb), dtype=torch.uint8, pin_memory=True)
+        s_host = torch.empty((n, s_rb), dtype=torch.uint8, pin_memory=True)
+        ids_host = torch.empty((n,), dtype=torch.int32, pin_memory=True)
+        w_uva = get_accelerator_view_from_cpu_tensor(w_host)
+        s_uva = get_accelerator_view_from_cpu_tensor(s_host)
+        ids_uva = get_accelerator_view_from_cpu_tensor(ids_host)
+
+        ready_flag = torch.ones(1, dtype=torch.int32, pin_memory=True)
+        done_flag = torch.ones(1, dtype=torch.int32, pin_memory=True)
+        hash_seq_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        ready_dev = engram_ssd.host_flag_dev_ptr(ready_flag, dev)
+        done_dev = engram_ssd.host_flag_dev_ptr(done_flag, dev)
+        hash_seq_dev = engram_ssd.host_flag_dev_ptr(hash_seq_flag, dev)
+
+        hashes_ring = torch.empty((8, T, total_heads), dtype=torch.int32, pin_memory=True)
+        staged = torch.empty((T, local_heads, dim), dtype=torch.bfloat16, device=dev)
+        grid = min(triton.cdiv(n, 16), 128)
+
+        def emit_dequant():
+            st_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+            engram_ssd.stream_wait_u32_eq(st_ptr, ready_dev, 1)
+            _engram_lookup_int4_kernel[(grid,)](
+                w_uva, s_uva.view(torch.float16), ids_uva.view(T, local_heads), staged,
+                0, n, n, local_heads, 1,
+                HEAD_START=0, LOCAL_HEADS=local_heads, TOTAL_HEADS=local_heads,
+                DIM=dim, QUANT_BLOCK=block, BLOCK_R=16, GRID=grid,
+            )
+            engram_ssd.stream_write_u32(st_ptr, ready_dev, 0)
+            engram_ssd.stream_write_u32(st_ptr, done_dev, 1)
+
+        # Warmup + capture FULL CUDA graph (matching ModelCudaGraphManager.capture)
+        ids_host.fill_(-1)
+        w_host.fill_(0x88)
+        s_host.zero_()
+        ext.set_flag_u32(done_flag, 1)
+        ext.set_flag_u32(ready_flag, 1)
+        emit_dequant()
+        torch.cuda.synchronize()
+        assert (staged == 0).all()
+
+        ext.set_flag_u32(done_flag, 1)
+        ext.set_flag_u32(ready_flag, 1)
+        cg = torch.cuda.CUDAGraph()
+        cap_stream = torch.cuda.Stream(device=dev)
+        with torch.cuda.graph(cg, stream=cap_stream):
+            emit_dequant()
+        torch.cuda.synchronize()
+
+        # Run 250 back-to-back zero-sync GPU-triggered replays (mix of owned + dead rows)
+        iters = 250
+        prev_seq = None
+        w_ref_i32 = w_ref.to(torch.int32)
+        s_ref_f32 = s_f16.to(torch.float32)
+        t0 = time.perf_counter()
+        for step in range(1, iters + 1):
+            # Generate hashes on GPU to mimic engram_hash -> async D2H -> writeValue(hash_seq)
+            h_cpu = torch.randint(vocab_start - 10, vocab_end + 10, (T, total_heads), generator=g, dtype=torch.int32)
+            h_cpu[0, head_start] = -1  # explicit dead row
+            h_gpu = h_cpu.to(dev, non_blocking=True)
+
+            slot = step & 7
+            st_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+            hashes_ring[slot].copy_(h_gpu, non_blocking=True)
+            engram_ssd.stream_write_u32(st_ptr, ready_dev, 0)
+            engram_ssd.stream_write_u32(st_ptr, done_dev, 0)
+            prev_seq = ext.start_gather(h, hashes_ring[slot], w_host, s_host, ids_host, ready_flag, hash_seq_flag, step)
+            engram_ssd.stream_write_u32(st_ptr, hash_seq_dev, step)
+            cg.replay()
+
+            # Verify exact bit-identity every 25 steps and on first/last steps (also verifies
+            # dead-row 0x88/0x00 bytes when synced)
+            if step in (1, 2, 3, iters) or step % 25 == 0:
+                torch.cuda.synchronize()
+                ext.wait_flag_eq(done_flag, 1, 5000)
+                local = h_cpu[:, head_start : head_start + local_heads].reshape(-1).to(torch.int64)
+                owned = (local >= vocab_start) & (local < vocab_end)
+                safe = torch.where(owned, local, 0)
+                packed = w_ref_i32[safe]
+                nib = torch.stack([packed & 0xF, packed >> 4], dim=-1).reshape(n, dim)
+                sc = s_ref_f32[safe].repeat_interleave(block, dim=1)
+                ref = ((nib - 8).to(torch.float32) * sc).to(torch.bfloat16)
+                ref[~owned] = 0
+                got = staged.reshape(n, dim).cpu()
+                assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), f"mismatch at step {step}"
+                # Also verify dead-row 0x88 / 0x00 neutrality for n133 unpack133!
+                dead_idx = (~owned).nonzero(as_tuple=False).reshape(-1)
+                assert dead_idx.numel() > 0
+                assert (w_host[dead_idx] == 0x88).all(), "dead w_host not neutral 0x88"
+                assert (s_host[dead_idx] == 0x00).all(), "dead s_host not zero 0x00"
+        if prev_seq is not None:
+            ext.wait_gather(h, prev_seq)
+        torch.cuda.synchronize()
+        ext.wait_flag_eq(done_flag, 1, 5000)
+        dt_ms = (time.perf_counter() - t0) * 1e3 / iters
+        print(f"PASS: CUDA-graph async decode overlap ({iters} zero-sync replays, bit-identical + 0x88/0x00 dead rows, {dt_ms:.2f} ms/step)", flush=True)
+
+
 if __name__ == "__main__":
     ext = load_ext()
     test_io_uring_cache_dedup_and_eof(ext)
     test_cpu_hash_parity_vs_triton(ext)
+    test_cudagraph_async_decode_overlap(ext)
     print("ALL ENGRAM_IO TESTS OK")

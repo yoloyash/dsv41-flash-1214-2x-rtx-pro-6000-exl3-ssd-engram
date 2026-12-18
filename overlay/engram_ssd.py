@@ -22,6 +22,7 @@ read while layers 1-13 compute and staged when it reaches layer 14 (Project Maya
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import mmap
 import os
@@ -32,7 +33,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
-
 from vllm.logger import init_logger
 
 logger = init_logger("vllm.models.deepseek_v41.common.engram_ssd")
@@ -181,8 +181,60 @@ _PREFETCH_POOL: ThreadPoolExecutor | None = None
 _NATIVE = None   # engram_gather.cpp extension, False if disabled or unbuildable
 _NATIVE_POOLS: dict[str, int] = {}
 _IO_EXT = None   # engram_io.cpp extension, False if unbuildable
+_CUDA_MEMOPS = None  # (get_dev_ptr, wait_value32, write_value32) from libcuda.so.1, or False
+
+CU_STREAM_WAIT_VALUE_EQ = 0x1
 
 
+def _cuda_memops():
+    """Load CUDA driver stream memory op entry points for CUDA-graph async decode."""
+    global _CUDA_MEMOPS
+    if _CUDA_MEMOPS is None:
+        _CUDA_MEMOPS = False
+        try:
+            lib = ctypes.CDLL("libcuda.so.1")
+            get_dp = lib.cuMemHostGetDevicePointer_v2
+            get_dp.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_uint]
+            get_dp.restype = ctypes.c_int
+            wait32 = lib.cuStreamWaitValue32_v2
+            wait32.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint]
+            wait32.restype = ctypes.c_int
+            write32 = lib.cuStreamWriteValue32_v2
+            write32.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint]
+            write32.restype = ctypes.c_int
+            _CUDA_MEMOPS = (get_dp, wait32, write32)
+        except Exception as e:
+            logger.warning("Engram SSD: libcuda stream memops unavailable (%s); async decode disabled", e)
+    return _CUDA_MEMOPS
+
+
+def host_flag_dev_ptr(flag_t: torch.Tensor, device: torch.device) -> int:
+    """Return the UVA device pointer for a pinned CPU int32 flag tensor."""
+    ops = _cuda_memops()
+    assert ops, "CUDA driver stream memops unavailable"
+    get_dp = ops[0]
+    with torch.cuda.device(device):
+        dev_ptr = ctypes.c_uint64(0)
+        rc = get_dp(ctypes.byref(dev_ptr), ctypes.c_void_p(flag_t.data_ptr()), 0)
+        if rc != 0:
+            raise RuntimeError(f"cuMemHostGetDevicePointer_v2 failed: rc={rc}")
+        return int(dev_ptr.value)
+
+
+def stream_wait_u32_eq(stream_ptr: int, dev_ptr: int, val: int) -> None:
+    ops = _cuda_memops()
+    assert ops
+    rc = ops[1](ctypes.c_void_p(stream_ptr), ctypes.c_uint64(dev_ptr), ctypes.c_uint32(val), CU_STREAM_WAIT_VALUE_EQ)
+    if rc != 0:
+        raise RuntimeError(f"cuStreamWaitValue32_v2 failed: rc={rc}")
+
+
+def stream_write_u32(stream_ptr: int, dev_ptr: int, val: int) -> None:
+    ops = _cuda_memops()
+    assert ops
+    rc = ops[2](ctypes.c_void_p(stream_ptr), ctypes.c_uint64(dev_ptr), ctypes.c_uint32(val), 0)
+    if rc != 0:
+        raise RuntimeError(f"cuStreamWriteValue32_v2 failed: rc={rc}")
 def _io_ext():
     """Load engram_io.cpp (io_uring + O_DIRECT + CLOCK row cache + C++ n-gram hash)."""
     global _IO_EXT
@@ -297,7 +349,7 @@ def _compute_cache_bytes(
     if (per_table_mb := os.environ.get("DSV41_ENGRAM_SSD_CACHE_MB")) is not None:
         return max(0, int(float(per_table_mb) * (1 << 20)))
 
-    total_gb = float(os.environ.get("DSV41_ENGRAM_SSD_CACHE_GB", "20"))
+    total_gb = float(os.environ.get("DSV41_ENGRAM_SSD_CACHE_GB", "26"))
     if total_gb <= 0:
         return 0
 
@@ -345,10 +397,10 @@ class SsdEngramTable:
         prefix = f"layers.{layer_id}.engram.embed"
         self.emb = emb
         self.layer_id = layer_id
+        self.device = device
         self.dim, self.block = emb.dim, emb.block_size
         self.local_heads = emb.part_n_hash_cols
         self.total_heads = getattr(emb, "n_hash_cols", emb.head_start + self.local_heads)
-
         io_mode = os.environ.get("DSV41_ENGRAM_SSD_IO", "iouring").strip().lower()
         want_iouring = io_mode == "iouring"
         io_ext = _io_ext() if want_iouring else False
@@ -487,11 +539,164 @@ class SsdEngramTable:
                 (self.w_host.nbytes + self.s_host.nbytes) / 2**20,
             )
 
+        # CUDA-graph-safe async decode overlap (cuStreamWaitValue32_v2 + direct UVA dequant).
+        self.async_decode_enabled = False
+        self.async_max_tokens = int(os.environ.get("DSV41_ENGRAM_SSD_ASYNC_MAX_TOKENS", "511"))
+        self._ready_flag: torch.Tensor | None = None
+        self._done_flag: torch.Tensor | None = None
+        self._ready_flag_dev: int = 0
+        self._done_flag_dev: int = 0
+        self._w_host_uva: torch.Tensor | None = None
+        self._s_host_uva: torch.Tensor | None = None
+        self._ids_host_uva: torch.Tensor | None = None
+        self._async_seq: int | None = None
+        self._async_check_hashes: torch.Tensor | None = None
+        want_async = (
+            os.environ.get("DSV41_ENGRAM_SSD_ASYNC_DECODE", "1") == "1"
+            and self._io_handle is not None
+            and device.type == "cuda"
+            and bool(_cuda_memops())
+        )
+        if want_async:
+            try:
+                from vllm.models.deepseek_v41.common.engram import get_accelerator_view_from_cpu_tensor
+
+                with torch.cuda.device(device):
+                    self._ready_flag = torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True)
+                    self._done_flag = torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True)
+                    self._ready_flag_dev = host_flag_dev_ptr(self._ready_flag, device)
+                    self._done_flag_dev = host_flag_dev_ptr(self._done_flag, device)
+                    self._w_host_uva = get_accelerator_view_from_cpu_tensor(self.w_host)
+                    self._s_host_uva = get_accelerator_view_from_cpu_tensor(self.s_host)
+                    self._ids_host_uva = get_accelerator_view_from_cpu_tensor(self.ids_host)
+                self.async_decode_enabled = True
+                logger.info(
+                    "Engram layer %d: CUDA-graph async decode overlap enabled (max_tokens=%d, UVA direct dequant)",
+                    layer_id,
+                    self.async_max_tokens,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Engram layer %d: async decode init failed (%s); using sync decode staging",
+                    layer_id,
+                    e,
+                )
+                self.async_decode_enabled = False
+
     def io_stats(self) -> dict[str, int] | None:
         if self._io_handle is None:
             return None
         return _io_ext().table_stats(self._io_handle)
 
+    def async_decode_ready(self, num_tokens: int) -> bool:
+        return self.async_decode_enabled and 0 < num_tokens <= self.async_max_tokens
+
+    def wait_async_idle(self) -> None:
+        """Wait for any in-flight async decode worker AND its GPU UVA consumer to finish."""
+        if self._async_seq is not None:
+            seq = self._async_seq
+            self._async_seq = None
+            _io_ext().wait_gather(self._io_handle, seq)
+            if self._done_flag is not None:
+                _io_ext().wait_flag_eq(self._done_flag, 1, 30000)
+
+    def prepare_dummy_async(self, num_tokens: int) -> None:
+        """Prepare neutral dummy UVA buffers & flags before CUDA graph warmup/capture or profiling."""
+        self.wait_async_idle()
+        if not self.async_decode_ready(num_tokens):
+            return
+        torch.cuda.current_stream(self.device).synchronize()
+        n = num_tokens * self.local_heads
+        self.ids_host[:n].fill_(-1)
+        self.w_host[:n].fill_(0x88)
+        self.s_host[:n].zero_()
+        assert self._ready_flag is not None and self._done_flag is not None
+        # Keep done_flag=1 so CUDA graph capture (which records writeValue without executing it)
+        # never leaves done_flag stuck at 0 between capture sizes.
+        _io_ext().set_flag_u32(self._done_flag, 1)
+        _io_ext().set_flag_u32(self._ready_flag, 1)
+
+    def start_async(
+        self,
+        hashes: torch.Tensor,
+        hash_seq_flag: torch.Tensor,
+        wait_hash_seq: int,
+        stream_ptr: int,
+        check_hashes: torch.Tensor | None = None,
+    ) -> None:
+        """Enqueue zero-sync GPU-triggered async gather for a decode or small-batch step."""
+        assert self.async_decode_enabled and self._io_handle is not None
+        assert self._ready_flag is not None and self._done_flag is not None
+        evict_loaded_shards(self.model_dir)
+        # TableEngine's 4-slot SPSC ring enqueues without blocking on the prior step's
+        # GPU-gated worker (only backpressures if 4 steps are already queued).
+        # Reset ready/done on the GPU stream strictly AFTER the previous step's Layer 14 and
+        # BEFORE the caller writes hash_seq_flag = wait_hash_seq.
+        stream_write_u32(stream_ptr, self._ready_flag_dev, 0)
+        stream_write_u32(stream_ptr, self._done_flag_dev, 0)
+        self._async_check_hashes = check_hashes
+        self._async_seq = _io_ext().start_gather(
+            self._io_handle,
+            hashes,
+            self.w_host,
+            self.s_host,
+            self.ids_host,
+            self._ready_flag,
+            hash_seq_flag,
+            wait_hash_seq,
+        )
+
+    def emit_async_dequant(self, num_tokens: int, staged_rows: torch.Tensor) -> None:
+        """Emit cuStreamWaitValue32 + direct UVA int4 dequant + flag resets (graph-capturable)."""
+        from vllm.models.deepseek_v41.common.engram import _engram_lookup_int4_kernel
+        from vllm.triton_utils import triton
+
+        n = num_tokens * self.local_heads
+        out = staged_rows[:num_tokens]
+        assert out.is_contiguous() and out.shape[1:] == (self.local_heads, self.dim)
+        st = torch.cuda.current_stream(self.device)
+        stream_ptr = int(st.cuda_stream)
+        stream_wait_u32_eq(stream_ptr, self._ready_flag_dev, 1)
+        grid = min(triton.cdiv(n, 16), self.emb._num_sms)
+        _engram_lookup_int4_kernel[(grid,)](
+            self._w_host_uva,
+            self._s_host_uva.view(torch.float16),
+            self._ids_host_uva[:n].view(num_tokens, self.local_heads),
+            out,
+            0,
+            n,
+            n,
+            self.local_heads,
+            1,
+            HEAD_START=0,
+            LOCAL_HEADS=self.local_heads,
+            TOTAL_HEADS=self.local_heads,
+            DIM=self.dim,
+            QUANT_BLOCK=self.block,
+            BLOCK_R=16,
+            GRID=grid,
+        )
+        stream_write_u32(stream_ptr, self._ready_flag_dev, 0)
+        stream_write_u32(stream_ptr, self._done_flag_dev, 1)
+        if (
+            self.check
+            and self._async_check_hashes is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            hashes = self._async_check_hashes
+            self._async_check_hashes = None
+            st.synchronize()
+            rows, owned = self._rows_owned_from_hashes(hashes)
+            self._check(rows, owned, out)
+
+    def _rows_owned_from_hashes(self, hashes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        emb = self.emb
+        local = hashes[:, emb.head_start : emb.head_start + self.local_heads].to(torch.int64)
+        if (pad := self.local_heads - local.shape[1]) > 0:
+            local = torch.nn.functional.pad(local, (0, pad), value=-1)
+        rows = local.reshape(-1)
+        owned = (rows >= emb.vocab_start_idx) & (rows < emb.vocab_end_idx)
+        return rows, owned
     def _scale_ids(self, idx: torch.Tensor) -> torch.Tensor:
         """Table row ids -> rows of the scale source: the file (global ids) or s_res (local)."""
         if self.s_res is None:
@@ -583,9 +788,9 @@ class SsdEngramTable:
         if n == 0:
             return None
         evict_loaded_shards(self.model_dir)
-        # Host staging is reused every step: the previous step's copies must be done reading it.
+        # Host staging is reused every step: any prior async UVA read or H2D copy must be done.
+        self.wait_async_idle()
         self._copied.synchronize()
-
         if self._io_handle is not None:
             seq = (
                 None
@@ -669,13 +874,42 @@ class SsdEngramTable:
         )
         if self.check:
             if state[0] == "io":
-                emb = self.emb
-                local = hashes[:, emb.head_start : emb.head_start + self.local_heads].to(torch.int64)
-                if (pad := self.local_heads - local.shape[1]) > 0:
-                    local = torch.nn.functional.pad(local, (0, pad), value=-1)
-                rows = local.reshape(-1)
-                owned = (rows >= emb.vocab_start_idx) & (rows < emb.vocab_end_idx)
+                rows, owned = self._rows_owned_from_hashes(hashes)
             self._check(rows, owned, out)
+
+    def finish_packed_n133(
+        self, state: list | None, staged_rows: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Pack [w_host (n*12*128 B), s_host (n*12*16 B)] directly into staged_rows[:t] for
+        diffbot's n133 packed int4 P2P exchange (skips Triton dequant + cuts TP transfer 3.56x).
+        Returns (rows, owned) for post-exchange verification when check mode is on."""
+        if state is None:
+            return None
+        self.begin(state)
+        if state[0] == "io":
+            _, t, n, hashes, seq = state
+            _io_ext().wait_gather(self._io_handle, seq)
+        else:
+            _, t, n, rows, owned, _, futs = state
+            for fut in futs:
+                fut.result()
+            if not bool(owned.all()):
+                dead = ~owned
+                self.w_host[:n][dead] = 0x88
+                self.s_host[:n][dead] = 0
+
+        w_bytes = n * self.w.row_bytes
+        s_bytes = n * self.s.row_bytes
+        dest = staged_rows[:t].view(torch.uint8).flatten()
+        assert dest.numel() >= w_bytes + s_bytes, (dest.numel(), w_bytes + s_bytes)
+        dest[:w_bytes].copy_(self.w_host[:n].reshape(-1), non_blocking=True)
+        dest[w_bytes : w_bytes + s_bytes].copy_(self.s_host[:n].reshape(-1), non_blocking=True)
+        self._copied.record()
+        if self.check:
+            if state[0] == "io":
+                rows, owned = self._rows_owned_from_hashes(hashes)
+            return rows, owned
+        return None
 
     def prestage(self, hashes: torch.Tensor, staged_rows: torch.Tensor) -> None:
         self.finish(self.start(hashes), staged_rows)

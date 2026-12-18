@@ -506,6 +506,14 @@ struct DemandDesc {
   uint8_t* w_host = nullptr;
   uint8_t* s_host = nullptr;
   int32_t* ids_host = nullptr;
+  // Optional CUDA-graph async decode handshake (pinned host uint32_t flags):
+  // - If hash_seq_flag != nullptr && wait_hash_seq != 0, worker waits until GPU
+  //   writes *hash_seq_flag >= wait_hash_seq (after async D2H of hashes) before reading hashes.
+  // - If ready_flag != nullptr, worker release-stores 1 after w_host/s_host/ids_host are ready
+  //   so GPU's captured cuStreamWaitValue32_v2 unblocks Layer 1 / Layer 14.
+  uint32_t* ready_flag = nullptr;
+  const uint32_t* hash_seq_flag = nullptr;
+  uint32_t wait_hash_seq = 0;
 };
 
 struct TableStats {
@@ -610,14 +618,31 @@ class TableEngine {
     }
   }
 
+  void check_demand_error() {
+    std::string err;
+    {
+      std::lock_guard<std::mutex> g(err_mu_);
+      if (!demand_err_.empty()) {
+        err = std::move(demand_err_);
+        demand_err_.clear();
+      }
+    }
+    if (!err.empty()) {
+      throw std::runtime_error("engram_io demand gather failed: " + err);
+    }
+  }
+
   int64_t start_demand(const DemandDesc& desc) {
-    // Only one demand job can be in flight per table at a time (enforced by caller's
-    // _copied.synchronize() and finish()).
-    demand_desc_ = desc;
-    demand_err_.clear();
-    const uint64_t seq = demand_seq_.load(std::memory_order_relaxed) + 1;
+    const uint64_t prev_seq = demand_seq_.load(std::memory_order_relaxed);
+    // 4-slot SPSC ring: never blocks in 1-2 step async scheduling; waits only if
+    // 4 demands are already queued.
+    if (prev_seq >= kDemandRingSize) {
+      wait_demand(static_cast<int64_t>(prev_seq - (kDemandRingSize - 1)));
+    }
+    check_demand_error();
+    const uint64_t seq = prev_seq + 1;
+    demand_ring_[seq & (kDemandRingSize - 1)] = desc;
     g_active_demands.fetch_add(1, std::memory_order_release);
-    demand_pending_.store(true, std::memory_order_release);
     demand_seq_.store(seq, std::memory_order_release);
     if (worker_sleeping_.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> g(wake_mu_);
@@ -646,11 +671,7 @@ class TableEngine {
       done_cv_.wait(lk, [&] { return demand_done_seq_.load(std::memory_order_acquire) >= seq; });
       waiter_sleeping_.store(false, std::memory_order_relaxed);
     }
-    if (!demand_err_.empty()) {
-      std::string err = demand_err_;
-      demand_err_.clear();
-      throw std::runtime_error("engram_io demand gather failed: " + err);
-    }
+    check_demand_error();
   }
 
   int64_t start_prefetch(const int32_t* hashes, int64_t t, int64_t stride0, int64_t cols) {
@@ -835,6 +856,20 @@ class TableEngine {
   void execute_demand(const DemandDesc& d) {
     const int64_t n = d.t * local_heads_;
     if (n <= 0) return;
+    if (d.hash_seq_flag != nullptr && d.wait_hash_seq != 0) {
+      const auto t_wait0 = std::chrono::steady_clock::now();
+      while (static_cast<int32_t>(__atomic_load_n(d.hash_seq_flag, __ATOMIC_ACQUIRE) -
+                                  d.wait_hash_seq) < 0) {
+        if (spin_us_ > 0 &&
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_wait0)
+                    .count() < spin_us_) {
+          cpu_relax();
+        } else {
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+      }
+    }
     if (reset_stats_flag_.exchange(false, std::memory_order_acquire)) {
       local_stats_ = TableStats{};
     }
@@ -850,6 +885,8 @@ class TableEngine {
     uint64_t step_misses = 0;
 
     // Pass 1: probe CLOCK cache, copy hits + resident scales, deduplicate unique misses.
+    // Dead/unowned rows also get neutral packed int4 (0x88 -> nibble 8, 8-8=0) and zero scales
+    // so packed P2P unpackers without an ids array (e.g. n133 exchange133) produce exact +0.0.
     for (int64_t ti = 0; ti < d.t; ++ti) {
       const int32_t* row_p = d.hashes + ti * d.hashes_stride0 + head_start_;
       const int64_t base = ti * local_heads_;
@@ -858,6 +895,10 @@ class TableEngine {
         const int64_t r = row_p[h];
         if (r < vocab_start_ || r >= vocab_end_) {
           d.ids_host[out_i] = -1;
+          std::memset(d.w_host + static_cast<size_t>(out_i) * static_cast<size_t>(w_row_bytes_),
+                      0x88, static_cast<size_t>(w_row_bytes_));
+          std::memset(d.s_host + static_cast<size_t>(out_i) * static_cast<size_t>(s_row_bytes_),
+                      0x00, static_cast<size_t>(s_row_bytes_));
           continue;
         }
         d.ids_host[out_i] = static_cast<int32_t>(out_i);
@@ -877,10 +918,14 @@ class TableEngine {
         }
       }
       for (int64_t h = valid_h; h < local_heads_; ++h) {
-        d.ids_host[base + h] = -1;
+        const int64_t out_i = base + h;
+        d.ids_host[out_i] = -1;
+        std::memset(d.w_host + static_cast<size_t>(out_i) * static_cast<size_t>(w_row_bytes_),
+                    0x88, static_cast<size_t>(w_row_bytes_));
+        std::memset(d.s_host + static_cast<size_t>(out_i) * static_cast<size_t>(s_row_bytes_),
+                    0x00, static_cast<size_t>(s_row_bytes_));
       }
     }
-
     const size_t total_u = unique_rows_.size();
     local_stats_.hits += step_hits;
     local_stats_.misses += step_misses;
@@ -957,8 +1002,7 @@ class TableEngine {
     clear_dedup_touched();
 
     for (uint32_t lr : rows) {
-      if (demand_pending_.load(std::memory_order_acquire) ||
-          g_active_demands.load(std::memory_order_acquire) > 0) {
+      if (has_pending_demand()) {
         ++local_stats_.pf_preempted;
         clear_dedup_touched();
         return;
@@ -982,8 +1026,7 @@ class TableEngine {
     bool preempted = false;
 
     while ((next_u < total_u && !preempted) || in_flight > 0) {
-      if (!preempted && (demand_pending_.load(std::memory_order_acquire) ||
-                         g_active_demands.load(std::memory_order_acquire) > 0)) {
+      if (!preempted && has_pending_demand()) {
         preempted = true;
         ++local_stats_.pf_preempted;
       }
@@ -1062,16 +1105,25 @@ class TableEngine {
     std::vector<uint32_t> local_pf;
 
     for (;;) {
-      // 1. Demand jobs always take strict priority.
+      // 1. Demand jobs always take strict priority (FIFO through 4-slot SPSC ring).
       const uint64_t cur_demand = demand_seq_.load(std::memory_order_acquire);
-      if (cur_demand != seen_demand) {
+      if (seen_demand < cur_demand) {
+        const uint64_t next_seq = seen_demand + 1;
+        const DemandDesc desc = demand_ring_[next_seq & (kDemandRingSize - 1)];
         try {
-          execute_demand(demand_desc_);
+          execute_demand(desc);
         } catch (const std::exception& e) {
-          demand_err_ = e.what();
+          std::lock_guard<std::mutex> g(err_mu_);
+          if (demand_err_.empty()) demand_err_ = e.what();
         }
-        seen_demand = cur_demand;
-        demand_pending_.store(false, std::memory_order_release);
+        if (desc.ready_flag != nullptr) {
+          // Release fence + atomic store: ensure all w_host/s_host/ids_host writes are
+          // globally visible over PCIe before GPU cuStreamWaitValue32_v2 sees 1.
+          // Always signal even on error so GPU never deadlocks; CPU raises via wait_demand().
+          std::atomic_thread_fence(std::memory_order_release);
+          __atomic_store_n(desc.ready_flag, 1u, __ATOMIC_RELEASE);
+        }
+        seen_demand = next_seq;
         g_active_demands.fetch_sub(1, std::memory_order_release);
         demand_done_seq_.store(seen_demand, std::memory_order_release);
         if (waiter_sleeping_.load(std::memory_order_acquire)) {
@@ -1185,12 +1237,17 @@ class TableEngine {
   bool init_done_ = false;
   std::string init_err_;
 
-  DemandDesc demand_desc_;
+  static constexpr size_t kDemandRingSize = 4;
+  inline bool has_pending_demand() const noexcept {
+    return demand_seq_.load(std::memory_order_acquire) !=
+               demand_done_seq_.load(std::memory_order_relaxed) ||
+           g_active_demands.load(std::memory_order_acquire) > 0;
+  }
+  DemandDesc demand_ring_[kDemandRingSize];
+  std::mutex err_mu_;
   std::string demand_err_;
   std::atomic<uint64_t> demand_seq_{0};
   std::atomic<uint64_t> demand_done_seq_{0};
-  std::atomic<bool> demand_pending_{false};
-
   std::mutex done_mu_;
   std::condition_variable done_cv_;
   std::atomic<bool> waiter_sleeping_{false};
@@ -1273,7 +1330,10 @@ int64_t create_table(const std::string& w_path, int64_t w_offset, int64_t w_row_
 }
 
 int64_t start_gather(int64_t handle, const torch::Tensor& hashes_2d, const torch::Tensor& w_host,
-                     const torch::Tensor& s_host, const torch::Tensor& ids_host) {
+                     const torch::Tensor& s_host, const torch::Tensor& ids_host,
+                     c10::optional<torch::Tensor> ready_flag_opt,
+                     c10::optional<torch::Tensor> hash_seq_flag_opt,
+                     int64_t wait_hash_seq) {
   TORCH_CHECK(hashes_2d.device().is_cpu() && hashes_2d.dim() == 2 &&
                   hashes_2d.scalar_type() == torch::kInt32 && hashes_2d.stride(1) == 1,
               "engram_io: hashes_2d must be CPU [T, C] int32 with stride(1)==1");
@@ -1295,6 +1355,20 @@ int64_t start_gather(int64_t handle, const torch::Tensor& hashes_2d, const torch
   desc.w_host = w_host.data_ptr<uint8_t>();
   desc.s_host = s_host.data_ptr<uint8_t>();
   desc.ids_host = ids_host.data_ptr<int32_t>();
+  if (ready_flag_opt.has_value() && ready_flag_opt->defined()) {
+    TORCH_CHECK(ready_flag_opt->device().is_cpu() && ready_flag_opt->is_contiguous() &&
+                    ready_flag_opt->scalar_type() == torch::kInt32 && ready_flag_opt->numel() >= 1,
+                "engram_io: ready_flag must be contiguous CPU int32[>=1]");
+    desc.ready_flag = reinterpret_cast<uint32_t*>(ready_flag_opt->data_ptr<int32_t>());
+  }
+  if (hash_seq_flag_opt.has_value() && hash_seq_flag_opt->defined()) {
+    TORCH_CHECK(hash_seq_flag_opt->device().is_cpu() && hash_seq_flag_opt->is_contiguous() &&
+                    hash_seq_flag_opt->scalar_type() == torch::kInt32 &&
+                    hash_seq_flag_opt->numel() >= 1,
+                "engram_io: hash_seq_flag must be contiguous CPU int32[>=1]");
+    desc.hash_seq_flag = reinterpret_cast<const uint32_t*>(hash_seq_flag_opt->data_ptr<int32_t>());
+    desc.wait_hash_seq = static_cast<uint32_t>(wait_hash_seq);
+  }
 
   pybind11::gil_scoped_release release;
   TableEngine& eng = get_engine(handle);
@@ -1305,6 +1379,41 @@ int64_t start_gather(int64_t handle, const torch::Tensor& hashes_2d, const torch
               "engram_io: s_host shape too small or row_bytes mismatch");
   TORCH_CHECK(ids_host.size(0) >= need_rows, "engram_io: ids_host too small");
   return eng.start_demand(desc);
+}
+
+void set_flag_u32(const torch::Tensor& flag_t, int64_t val) {
+  TORCH_CHECK(flag_t.device().is_cpu() && flag_t.is_contiguous() &&
+                  flag_t.scalar_type() == torch::kInt32 && flag_t.numel() >= 1,
+              "engram_io: flag must be contiguous CPU int32[>=1]");
+  auto* p = reinterpret_cast<uint32_t*>(flag_t.data_ptr<int32_t>());
+  std::atomic_thread_fence(std::memory_order_release);
+  __atomic_store_n(p, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+}
+
+void wait_flag_eq(const torch::Tensor& flag_t, int64_t target, int64_t timeout_ms) {
+  TORCH_CHECK(flag_t.device().is_cpu() && flag_t.is_contiguous() &&
+                  flag_t.scalar_type() == torch::kInt32 && flag_t.numel() >= 1,
+              "engram_io: flag must be contiguous CPU int32[>=1]");
+  const auto* p = reinterpret_cast<const uint32_t*>(flag_t.data_ptr<int32_t>());
+  const uint32_t want = static_cast<uint32_t>(target);
+  pybind11::gil_scoped_release release;
+  if (__atomic_load_n(p, __ATOMIC_ACQUIRE) == want) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  while (__atomic_load_n(p, __ATOMIC_ACQUIRE) != want) {
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    if (elapsed_us < 1000) {
+      cpu_relax();
+    } else if (timeout_ms > 0 && elapsed_us >= timeout_ms * 1000) {
+      throw std::runtime_error("engram_io: wait_flag_eq timed out after " +
+                               std::to_string(timeout_ms) + " ms (got=" +
+                               std::to_string(__atomic_load_n(p, __ATOMIC_RELAXED)) +
+                               ", want=" + std::to_string(want) + ")");
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  }
 }
 
 void wait_gather(int64_t handle, int64_t seq) {
@@ -1462,8 +1571,17 @@ void hash_spans(const std::vector<torch::Tensor>& token_arrays, const std::vecto
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("probe_io_uring", &probe_io_uring);
   m.def("create_table", &create_table);
-  m.def("start_gather", &start_gather);
+  m.def("start_gather", &start_gather,
+        pybind11::arg("handle"), pybind11::arg("hashes_2d"), pybind11::arg("w_host"),
+        pybind11::arg("s_host"), pybind11::arg("ids_host"),
+        pybind11::arg("ready_flag") = c10::nullopt,
+        pybind11::arg("hash_seq_flag") = c10::nullopt,
+        pybind11::arg("wait_hash_seq") = 0);
   m.def("wait_gather", &wait_gather);
+  m.def("set_flag_u32", &set_flag_u32);
+  m.def("wait_flag_eq", &wait_flag_eq,
+        pybind11::arg("flag_t"), pybind11::arg("target"),
+        pybind11::arg("timeout_ms") = 30000);
   m.def("start_prefetch", &start_prefetch);
   m.def("table_stats", &table_stats);
   m.def("reset_stats", &reset_stats);

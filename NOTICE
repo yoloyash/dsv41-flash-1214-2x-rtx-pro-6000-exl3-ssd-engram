@@ -1,0 +1,12 @@
+dsv41-flash-1214-2x-rtx-pro-6000-exl3-ssd-engram
+Copyright (c) 2026 Yash Khurana
+
+This repository contains no model weights, no vLLM source files, and no copy of diffbot's recipe.
+All files in this repository are released under the MIT License (see LICENSE).
+
+The Engram prestage architecture (prepare_inputs hook, engram_prestage / engram_prestage_dummy,
+hash parity check, fail-loud guards, step timer) follows nktlabs/dsv41-flash-engram-disk-prestage
+(MIT, see ATTRIBUTIONS.md), adapted to DeepSeek-V4.1-Flash-1214's int4 Engram tables and applied
+at runtime via a .pth MetaPathFinder hook (overlay/zz_engram_ssd.pth, overlay/engram_ssd_hook.py).
+The native C++ row gather pool (overlay/engram_gather.cpp) includes the GIL/mutex deadlock fix
+contributed by mtb-ninja in PR #1 of dsv41-flash-1017-2x-rtx-pro-6000-ssd-engram.

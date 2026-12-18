@@ -82,8 +82,9 @@ def _patch_engram(m) -> None:
             layout.layer_ids[layer_hash_index],
             self.staged_rows.shape[0],
             self.staged_rows.device,
+            layer_hash_index=layer_hash_index,
+            num_engram_layers=len(layout.layer_ids),
         )
-
     def prestage_start(self, hash_ids, lazy: bool = False):
         assert self.ssd_table is not None
         return self.ssd_table.start(hash_ids, lazy)
@@ -143,12 +144,24 @@ class _PrestageStats:
         self.rows: list[tuple[int, float, float, int]] = []
         self.waits: dict[int, list[float]] = {}
         self.checked = 0
+        self.cpu_hashed_steps = 0
+        self._last_io: dict[int, dict[str, int]] = {}
 
     def wait(self, layer: int, seconds: float) -> None:
         self.waits.setdefault(layer, []).append(seconds)
 
-    def record(self, tokens: int, hash_s: float, stage_s: float, prefetched: int = 0) -> None:
+    def record(
+        self,
+        tokens: int,
+        hash_s: float,
+        stage_s: float,
+        prefetched: int = 0,
+        engrams: list | None = None,
+        cpu_hashed: bool = False,
+    ) -> None:
         self.rows.append((tokens, hash_s, stage_s, prefetched))
+        if cpu_hashed:
+            self.cpu_hashed_steps += 1
         if len(self.rows) < self.every:
             return
 
@@ -163,10 +176,39 @@ class _PrestageStats:
             f", layer {layer} deferred wait p50 {q(v, .5):.2f} max {q(v, 1):.2f} ms ({len(v)} steps)"
             for layer, v in sorted(self.waits.items())
         )
+        io_parts = []
+        if engrams:
+            for e in engrams:
+                st = e.ssd_table.io_stats()
+                if st is None:
+                    continue
+                lid = e.ssd_table.layer_id
+                prev = self._last_io.get(lid, {})
+                dh = st["hits"] - prev.get("hits", 0)
+                dm = st["misses"] - prev.get("misses", 0)
+                dd = st["dedup_hits"] - prev.get("dedup_hits", 0)
+                dio = st["io_reads"] - prev.get("io_reads", 0)
+                dpf = st["pf_reads"] - prev.get("pf_reads", 0)
+                dpre = st["pf_preempted"] - prev.get("pf_preempted", 0)
+                dmb = (st["io_bytes"] - prev.get("io_bytes", 0)) / (1 << 20)
+                self._last_io[lid] = st
+                tot = dh + dm
+                hit_pct = (100.0 * dh / tot) if tot else 0.0
+                fill_pct = (
+                    100.0 * st["cache_rows_used"] / st["cache_rows_cap"]
+                    if st["cache_rows_cap"] > 0
+                    else 0.0
+                )
+                io_parts.append(
+                    f"L{lid}[hit={hit_pct:.1f}% dedup={dd} io={dio} pf={dpf}(pre={dpre}) "
+                    f"read={dmb:.1f}MiB fill={fill_pct:.1f}%]"
+                )
+        io_str = (" | " + " ".join(io_parts)) if io_parts else ""
         self._logger.info(
-            "engram prestage %d steps, mean tokens %.1f: hash+sync p50 %.2f p99 %.2f ms, "
-            "row gather+stage p50 %.2f p99 %.2f ms, prefetched tokens %d, hash checks %d%s",
+            "engram prestage %d steps (cpu_hash=%d), mean tokens %.1f: hash+sync p50 %.2f p99 %.2f ms, "
+            "row gather+stage p50 %.2f p99 %.2f ms, prefetched tokens %d, hash checks %d%s%s",
             len(self.rows),
+            self.cpu_hashed_steps,
             _st.mean(r[0] for r in self.rows),
             ms(1, 0.5),
             ms(1, 0.99),
@@ -175,10 +217,11 @@ class _PrestageStats:
             sum(r[3] for r in self.rows),
             self.checked,
             waits,
+            io_str,
         )
         self.rows.clear()
         self.waits.clear()
-
+        self.cpu_hashed_steps = 0
 
 def _patch_model(m) -> None:
     import torch
@@ -209,15 +252,44 @@ def _patch_model(m) -> None:
                     "DSV41_ENGRAM_SSD=1 needs the V2 model runner "
                     "(the V1 slot cache is written inside the forward)"
                 )
+            from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+
             dev = self.engram_hash.multipliers.device
             n_layers, max_ngram = self.engram_hash.multipliers.shape
             n_heads = self.engram_hash.primes.shape[-1]
+            n_hash_cols = (max_ngram - 1) * n_heads
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.prestaged_hashes = torch.full(
-                (max_tokens, n_layers, (max_ngram - 1) * n_heads),
+                (max_tokens, n_layers, n_hash_cols),
                 DEAD_ID,
                 dtype=torch.int32,
                 device=dev,
+            )
+            self._hashes_cpu_buf = torch.empty(
+                (max_tokens, n_layers, n_hash_cols),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            )
+            self._pf_hashes_cpu_buf: torch.Tensor | None = None
+            self._cpu_token_map = (
+                self.engram_hash.token_map.detach().to("cpu", dtype=torch.int32).contiguous()
+            )
+            self._cpu_multipliers = (
+                self.engram_hash.multipliers.detach().to("cpu", dtype=torch.int64).contiguous()
+            )
+            self._cpu_primes = (
+                self.engram_hash.primes.detach().to("cpu", dtype=torch.int64).contiguous()
+            )
+            self._cpu_offsets = (
+                self.engram_hash.offsets.detach().to("cpu", dtype=torch.int64).contiguous()
+            )
+            self._cpu_pad_id = int(self.engram_hash.pad_id)
+            self._cpu_dead_id = int(DEAD_ID)
+            self._cpu_image_sentinel_id = int(IMAGE_SENTINEL_BASE_ID)
+            self._cpu_hash_enabled = (
+                os.environ.get("DSV41_ENGRAM_SSD_CPU_HASH", "1") == "1"
+                and engram_ssd.cpu_hash_available()
             )
             self._prestage_dummy_block_table = torch.zeros(
                 (1, 1), dtype=torch.int32, device=dev
@@ -233,6 +305,36 @@ def _patch_model(m) -> None:
                     int(os.environ.get("DSV41_ENGRAM_SSD_DEFER_MIN_TOKENS", "512")),
                     graph_max + 1,
                 )
+            self._prefetch_l1_only = (
+                os.environ.get("DSV41_ENGRAM_SSD_PREFETCH_L1_ONLY", "1") == "1"
+            )
+
+    def cpu_hash_spans(
+        self,
+        spans: list[tuple[torch.Tensor, int, int]],
+        out_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        total = sum(length for _, _, length in spans)
+        n_layers, n_hash_cols = self.prestaged_hashes.shape[1], self.prestaged_hashes.shape[2]
+        if out_buf is None or out_buf.shape[0] < total:
+            out_buf = torch.empty((total, n_layers, n_hash_cols), dtype=torch.int32, device="cpu")
+        arrays = [arr for arr, _, _ in spans]
+        starts = [start for _, start, _ in spans]
+        lengths = [length for _, _, length in spans]
+        engram_ssd.hash_spans_cpu(
+            arrays,
+            starts,
+            lengths,
+            self._cpu_token_map,
+            self._cpu_multipliers,
+            self._cpu_primes,
+            self._cpu_offsets,
+            self._cpu_pad_id,
+            self._cpu_dead_id,
+            self._cpu_image_sentinel_id,
+            out_buf,
+        )
+        return out_buf[:total]
 
     def engram_prestage(
         self,
@@ -240,7 +342,8 @@ def _patch_model(m) -> None:
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
         lookback_token_ids: torch.Tensor,
-        prefetch: tuple[torch.Tensor, ...] | None = None,
+        prefetch: tuple[torch.Tensor, ...] | list[tuple[torch.Tensor, int, int]] | None = None,
+        cpu_step_spans: list[tuple[torch.Tensor, int, int]] | None = None,
     ) -> None:
         assert self.engram_hash is not None and self.prestaged_hashes is not None
         num_tokens = input_ids.shape[0]
@@ -252,19 +355,29 @@ def _patch_model(m) -> None:
         if not self.engram_hash.ensure_cache():
             self.engram_prestage_dummy(num_tokens)
             return
+        check = engram_ssd.engram_ssd_check_enabled()
         t0 = time.perf_counter()
-        hashes = self.engram_hash(
-            input_ids,
-            positions,
-            query_start_loc,
-            m.image_sentinel_mask(input_ids),
-            lookback_token_ids,
-            m.image_sentinel_mask(lookback_token_ids),
-            self._prestage_dummy_slot_mapping,
-            self._prestage_dummy_block_table,
-        )
-        self.prestaged_hashes[:num_tokens].copy_(hashes)
-        hashes_cpu = hashes.cpu()
+        cpu_hashed = False
+        if cpu_step_spans is not None and self._cpu_hash_enabled:
+            hashes_cpu = self.cpu_hash_spans(cpu_step_spans, self._hashes_cpu_buf)
+            cpu_hashed = True
+            if check:
+                self.prestaged_hashes[:num_tokens].copy_(hashes_cpu)
+        else:
+            hashes = self.engram_hash(
+                input_ids,
+                positions,
+                query_start_loc,
+                m.image_sentinel_mask(input_ids),
+                lookback_token_ids,
+                m.image_sentinel_mask(lookback_token_ids),
+                self._prestage_dummy_slot_mapping,
+                self._prestage_dummy_block_table,
+            )
+            if check:
+                self.prestaged_hashes[:num_tokens].copy_(hashes)
+            hashes_cpu = self._hashes_cpu_buf[:num_tokens]
+            hashes_cpu.copy_(hashes, non_blocking=False)
         t1 = time.perf_counter()
         engrams = [
             layer.engram
@@ -282,24 +395,34 @@ def _patch_model(m) -> None:
         ]
         p_hashes = None
         if prefetch is not None:
-            p_ids, p_positions, p_query_start_loc, p_lookback = prefetch
-            p_hashes = self.engram_hash(
-                p_ids,
-                p_positions,
-                p_query_start_loc,
-                m.image_sentinel_mask(p_ids),
-                p_lookback,
-                m.image_sentinel_mask(p_lookback),
-                self._prestage_dummy_slot_mapping,
-                self._prestage_dummy_block_table,
-            ).cpu()
+            if isinstance(prefetch, list):
+                pf_total = sum(length for _, _, length in prefetch)
+                if self._pf_hashes_cpu_buf is None or self._pf_hashes_cpu_buf.shape[0] < pf_total:
+                    self._pf_hashes_cpu_buf = torch.empty(
+                        (pf_total, self.prestaged_hashes.shape[1], self.prestaged_hashes.shape[2]),
+                        dtype=torch.int32,
+                        device="cpu",
+                    )
+                p_hashes = self.cpu_hash_spans(prefetch, self._pf_hashes_cpu_buf)
+            else:
+                p_ids, p_positions, p_query_start_loc, p_lookback = prefetch
+                p_hashes = self.engram_hash(
+                    p_ids,
+                    p_positions,
+                    p_query_start_loc,
+                    m.image_sentinel_mask(p_ids),
+                    p_lookback,
+                    m.image_sentinel_mask(p_lookback),
+                    self._prestage_dummy_slot_mapping,
+                    self._prestage_dummy_block_table,
+                ).cpu()
         prefetched = 0 if p_hashes is None else p_hashes.shape[0]
 
         def submit_prefetch() -> None:
             if p_hashes is not None:
-                for e in engrams:
+                targets = engrams[:1] if self._prefetch_l1_only else engrams
+                for e in targets:
                     e.prestage_prefetch(p_hashes[:, e.layer_hash_index])
-
         if defer:
             stats = self._prestage_stats
 
@@ -322,8 +445,9 @@ def _patch_model(m) -> None:
             t2 = time.perf_counter()
             submit_prefetch()
         self.prestaged_tokens = num_tokens
-        self._prestage_stats.record(num_tokens, t1 - t0, t2 - t1, prefetched)
-
+        self._prestage_stats.record(
+            num_tokens, t1 - t0, t2 - t1, prefetched, engrams=engrams, cpu_hashed=cpu_hashed
+        )
     def engram_prestage_dummy(self, num_tokens: int) -> None:
         assert self.prestaged_hashes is not None
         self.prestaged_hashes[:num_tokens].fill_(DEAD_ID)
@@ -419,6 +543,7 @@ def _patch_model(m) -> None:
     )
 
     C.__init__ = _m_init
+    C.cpu_hash_spans = cpu_hash_spans
     C.engram_prestage = engram_prestage
     C.engram_prestage_dummy = engram_prestage_dummy
     C._check_engram_prestage = _check_engram_prestage
@@ -431,8 +556,31 @@ def _patch_model_state(m) -> None:
     import torch
 
     C = m.DeepseekV41ModelState
+    orig_add_request = C.add_request
+    orig_remove_request = C.remove_request
     orig_prepare_inputs = C.prepare_inputs
     orig_prepare_dummy = C.prepare_dummy_inputs
+
+    def add_request(self, req_index: int, new_req_data) -> None:
+        orig_add_request(self, req_index, new_req_data)
+        ptoks = getattr(new_req_data, "prefill_token_ids", None)
+        if ptoks is not None:
+            bufs = self.__dict__.setdefault("_engram_prompt_tokens", {})
+            req_map = self.__dict__.setdefault("_engram_req_id_to_idx", {})
+            bufs[req_index] = torch.as_tensor(ptoks, dtype=torch.int32).contiguous()
+            req_id = getattr(new_req_data, "req_id", None)
+            if req_id is not None:
+                req_map[req_id] = req_index
+
+    def remove_request(self, req_id: str, *args, **kwargs):
+        req_map = self.__dict__.get("_engram_req_id_to_idx")
+        if req_map is not None:
+            idx = req_map.pop(req_id, None)
+            if idx is not None:
+                bufs = self.__dict__.get("_engram_prompt_tokens")
+                if bufs is not None:
+                    bufs.pop(idx, None)
+        return orig_remove_request(self, req_id, *args, **kwargs)
 
     def _engram_prestage_model(self):
         cached = self.__dict__.get("_prestage_model", False)
@@ -486,7 +634,44 @@ def _patch_model_state(m) -> None:
             lookback,
         )
 
-    def _engram_prefetch_inputs(self, input_batch, req_states, window):
+    def _engram_cpu_step_spans(self, inner, input_batch):
+        if not getattr(inner, "_cpu_hash_enabled", False):
+            return None
+        if (
+            not input_batch.has_prefill
+            or input_batch.num_reqs <= 0
+            or input_batch.num_draft_tokens != 0
+            or input_batch.num_tokens != input_batch.num_tokens_after_padding
+        ):
+            return None
+        bufs = self.__dict__.get("_engram_prompt_tokens")
+        if not bufs:
+            return None
+        qsl = input_batch.query_start_loc_np
+        spans: list[tuple[torch.Tensor, int, int]] = []
+        total = 0
+        for i in range(input_batch.num_reqs):
+            if not input_batch.is_prefilling_np[i]:
+                return None
+            a = int(input_batch.num_computed_prefill_tokens_np[i])
+            n = int(input_batch.num_scheduled_tokens[i])
+            if (
+                int(input_batch.num_computed_tokens_np[i]) != a
+                or int(qsl[i + 1] - qsl[i]) != n
+                or a + n > int(input_batch.prefill_len_np[i])
+            ):
+                return None
+            req_idx = int(input_batch.idx_mapping_np[i])
+            arr = bufs.get(req_idx)
+            if arr is None or a + n > arr.shape[0]:
+                return None
+            spans.append((arr, a, n))
+            total += n
+        if total != input_batch.num_tokens:
+            return None
+        return spans
+
+    def _engram_prefetch_inputs(self, inner, input_batch, req_states, window):
         budget = self.__dict__.get("_engram_prefetch_budget")
         if budget is None:
             budget = int(os.environ.get("DSV41_ENGRAM_SSD_PREFETCH", "0"))
@@ -512,19 +697,35 @@ def _patch_model_state(m) -> None:
         self._engram_prefetched = live
         if not spans:
             return None
+        if getattr(inner, "_cpu_hash_enabled", False):
+            bufs = self.__dict__.get("_engram_prompt_tokens")
+            if bufs:
+                cpu_spans: list[tuple[torch.Tensor, int, int]] = []
+                ok = True
+                for req_idx, start, stop in spans:
+                    arr = bufs.get(req_idx)
+                    if arr is None or stop > arr.shape[0]:
+                        ok = False
+                        break
+                    cpu_spans.append((arr, start, stop - start))
+                if ok:
+                    return cpu_spans
         return self._engram_hash_inputs(spans, input_batch, req_states, window)
 
     def _check_engram_prefetch(self, inner, input_batch, req_states, window) -> None:
         from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask
 
         qsl = input_batch.query_start_loc_np
+        bufs = self.__dict__.get("_engram_prompt_tokens") or {}
         for i in range(input_batch.num_reqs):
             if not input_batch.is_prefilling_np[i]:
                 continue
             a = int(input_batch.num_computed_prefill_tokens_np[i])
             n = int(input_batch.num_scheduled_tokens[i])
+            req_idx = int(input_batch.idx_mapping_np[i])
+            ref = inner.prestaged_hashes[int(qsl[i]) : int(qsl[i]) + n]
             ids, positions, query_start_loc, lookback = self._engram_hash_inputs(
-                [(int(input_batch.idx_mapping_np[i]), a, a + n)],
+                [(req_idx, a, a + n)],
                 input_batch,
                 req_states,
                 window,
@@ -539,12 +740,18 @@ def _patch_model_state(m) -> None:
                 inner._prestage_dummy_slot_mapping,
                 inner._prestage_dummy_block_table,
             )
-            ref = inner.prestaged_hashes[int(qsl[i]) : int(qsl[i]) + n]
             if not torch.equal(got, ref):
                 bad = int((got != ref).any(dim=-1).any(dim=-1).sum())
                 raise RuntimeError(
                     f"engram prefetch builder: {bad} of {n} tokens hash differently from the step"
                 )
+            if getattr(inner, "_cpu_hash_enabled", False) and req_idx in bufs and a + n <= bufs[req_idx].shape[0]:
+                got_cpu = inner.cpu_hash_spans([(bufs[req_idx], a, n)]).to(ref.device)
+                if not torch.equal(got_cpu, ref):
+                    bad = int((got_cpu != ref).any(dim=-1).any(dim=-1).sum())
+                    raise RuntimeError(
+                        f"engram CPU hash_spans check: {bad} of {n} tokens differ from GPU hash"
+                    )
             checked = self.__dict__.get("_engram_prefetch_checked", 0) + 1
             self._engram_prefetch_checked = checked
             if checked == 1 or checked % 50 == 0:
@@ -565,7 +772,8 @@ def _patch_model_state(m) -> None:
                 input_batch.positions,
                 input_batch.query_start_loc[: num_reqs + 1],
                 window,
-                self._engram_prefetch_inputs(input_batch, req_states, window),
+                self._engram_prefetch_inputs(inner, input_batch, req_states, window),
+                cpu_step_spans=self._engram_cpu_step_spans(inner, input_batch),
             )
             if (
                 self.__dict__.get("_engram_prefetch_budget", 0) > 0
@@ -581,8 +789,11 @@ def _patch_model_state(m) -> None:
             inner.engram_prestage_dummy(num_tokens)
         return model_inputs
 
+    C.add_request = add_request
+    C.remove_request = remove_request
     C._engram_prestage_model = _engram_prestage_model
     C._engram_hash_inputs = _engram_hash_inputs
+    C._engram_cpu_step_spans = _engram_cpu_step_spans
     C._engram_prefetch_inputs = _engram_prefetch_inputs
     C._check_engram_prefetch = _check_engram_prefetch
     C.prepare_inputs = prepare_inputs

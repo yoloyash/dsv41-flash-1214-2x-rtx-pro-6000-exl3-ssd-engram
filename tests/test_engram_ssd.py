@@ -28,31 +28,38 @@ dev = torch.device("cuda", 0)
 T = 4096
 tab = S.SsdEngramTable(emb, layer_id, T, dev, model_dir=pack)
 tab.check = True
+ref_w = S._ShardView(tab.w.path, f"layers.{layer_id}.engram.embed.weight", tab.w.row_bytes, use_mmap=True)
+ref_s = S._ShardView(tab.s.path, f"layers.{layer_id}.engram.embed.scale", tab.s.row_bytes, use_mmap=True)
 staged = torch.empty(T, lh, 256, dtype=torch.bfloat16, device=dev)
 g = torch.Generator().manual_seed(0)
 for t in (1, 6, 48, 4096):
-    h = torch.randint(0, n_emb, (t, heads), generator=g, dtype=torch.int32)
-    h[torch.rand(t, heads, generator=g) < 0.05] = -1
-    t0 = time.perf_counter()
-    tab.prestage(h, staged)
-    torch.cuda.synchronize()
-    dt = time.perf_counter() - t0
-    loc = h[:, emb.head_start:emb.head_start + lh].reshape(-1).long()
-    own = (loc >= vs) & (loc < ve)
-    uniq, inv = torch.unique(torch.where(own, loc, 0), return_inverse=True)
-    w = tab.w.table[uniq].to(dev)
-    sc = tab.s.table[uniq].to(dev).view(torch.float16)
-    ids = torch.where(own, inv, -1).view(t, lh).to(torch.int32).to(dev)
-    full = torch.full((t, heads), -1, dtype=torch.int32, device=dev)
-    full[:, emb.head_start:emb.head_start + lh] = ids
-    ref = torch.empty(t, lh, 256, dtype=torch.bfloat16, device=dev)
-    _engram_lookup_int4_kernel[(64,)](
-        w, sc, full, ref, 0, uniq.numel(), t * lh, full.stride(0), full.stride(1),
-        HEAD_START=emb.head_start, LOCAL_HEADS=lh, TOTAL_HEADS=heads,
-        DIM=256, QUANT_BLOCK=32, BLOCK_R=16, GRID=64,
-    )
-    torch.cuda.synchronize()
-    same = torch.equal(ref.view(torch.int16), staged[:t].view(torch.int16))
-    print(f"layer={layer_id} rank={tp_rank} T={t:5d} rows={t*lh:6d} total {dt*1e3:8.2f} ms bit-identical: {same}", flush=True)
-    assert same
+    # Strided 3D slice [T, 2, heads][:, 0] matches production engram_prestage layout.
+    h3 = torch.randint(0, n_emb, (t, 2, heads), generator=g, dtype=torch.int32)
+    h3[torch.rand(t, 2, heads, generator=g) < 0.05] = -1
+    h = h3[:, 0]
+    for pass_name in ("cold", "warm"):
+        t0 = time.perf_counter()
+        tab.prestage(h, staged)
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        loc = h[:, emb.head_start:emb.head_start + lh].reshape(-1).long()
+        own = (loc >= vs) & (loc < ve)
+        uniq, inv = torch.unique(torch.where(own, loc, 0), return_inverse=True)
+        w = ref_w.table[uniq].to(dev)
+        sc = ref_s.table[uniq].to(dev).view(torch.float16)
+        ids = torch.where(own, inv, -1).view(t, lh).to(torch.int32).to(dev)
+        full = torch.full((t, heads), -1, dtype=torch.int32, device=dev)
+        full[:, emb.head_start:emb.head_start + lh] = ids
+        ref = torch.empty(t, lh, 256, dtype=torch.bfloat16, device=dev)
+        _engram_lookup_int4_kernel[(64,)](
+            w, sc, full, ref, 0, uniq.numel(), t * lh, full.stride(0), full.stride(1),
+            HEAD_START=emb.head_start, LOCAL_HEADS=lh, TOTAL_HEADS=heads,
+            DIM=256, QUANT_BLOCK=32, BLOCK_R=16, GRID=64,
+        )
+        torch.cuda.synchronize()
+        same = torch.equal(ref.view(torch.int16), staged[:t].view(torch.int16))
+        st = tab.io_stats()
+        extra = f" hits={st['hits']} io={st['io_reads']} dedup={st['dedup_hits']}" if st else ""
+        print(f"layer={layer_id} rank={tp_rank} T={t:5d} ({pass_name}) total {dt*1e3:8.2f} ms bit-identical: {same}{extra}", flush=True)
+        assert same
 print("OK")

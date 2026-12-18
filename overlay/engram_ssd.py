@@ -3,28 +3,22 @@
 The stock 2x recipe pins both int4 Engram tables (~111 GB) in host RAM and reads them over UVA
 inside the CUDA graphs. Here they stay in the safetensors shards: each step the model runner
 hashes the batch eagerly (model.py engram_prestage), this module gathers the rows the step needs
-from an mmap of the shard into pinned host memory, copies them to the GPU once, and dequantizes
-them into the layer's persistent `staged_rows` with the stock int4 lookup kernel. The graphed
-forward then only reads `staged_rows`. The bytes and the dequant kernel are the stock ones, so
-the WKV input is bit-identical to the pinned-RAM path.
+into pinned host memory, copies them to the GPU once, and dequantizes them into the layer's
+persistent `staged_rows` with the stock int4 lookup kernel. The graphed forward then only reads
+`staged_rows`. The bytes and the dequant kernel are the stock ones, so the WKV input is
+bit-identical to the pinned-RAM path.
+
+Backends (DSV41_ENGRAM_SSD_IO):
+- `iouring` (default): native C++ worker per table (engram_io.cpp) with Linux io_uring +
+  O_DIRECT 512B/1024B reads (READ_FIXED), in-batch row deduplication, cooperative prefetch
+  preemption, spinning decode wakeup, NVMe APST keepalive, and a 15-way set-associative
+  128-byte CLOCK row cache sized asymmetrically across layers (L1 > L14) and TP ranks (TP1 > TP0).
+  Automatically falls back to `mmap` if io_uring_setup is blocked (e.g. Docker default seccomp).
+- `mmap`: legacy MADV_RANDOM mmap + engram_gather.cpp native thread pool (or Python pool fallback).
 
 Prefill chunks (DSV41_ENGRAM_SSD_DEFER=1) run eagerly, so they skip the wait before the forward:
 layer 1's rows are read first and staged when the forward reaches layer 1, then layer 14's are
 read while layers 1-13 compute and staged when it reaches layer 14 (Project Maya's ordering).
-
-Port of nktlabs/dsv41-flash-engram-disk-prestage (MIT) to the int4 tables of
-diffbot/DeepSeek-V4.1-Flash-EXL3-3bpw-2x-RTX-PRO-6000 and this vLLM nightly. Differences from
-it: int4 rows (128 B nibbles + 16 B fp16 scales, separate tensors) instead of FP8, rows gathered
-with a threaded index_select over an mmap instead of one preadv per row (a 16K-token prefill
-chunk needs ~400K rows per rank), and dequant on the GPU with the stock kernel.
-
-Rows are copied by engram_gather.cpp (DSV41_ENGRAM_SSD_NATIVE=1) on its own thread pool: on a Python
-pool, a decode step's few hundred rows cost mostly interpreter overhead.
-
-Page cache: MADV_RANDOM is what keeps a 128-byte row from costing a 512 KiB read-around, but
-since Linux 6.3 (vma_has_recency) the kernel also ignores accessed bits on such mappings, so
-Engram pages are never promoted and lose every eviction to the shard pages the loader read
-once. evict_loaded_shards() drops those after load so the Engram rows get the cache.
 """
 from __future__ import annotations
 
@@ -80,23 +74,34 @@ def _tensor_meta(path: str, name: str) -> tuple[int, tuple[int, ...], str]:
 
 
 class _ShardView:
-    """Read-only mmap of one tensor in a safetensors shard as a [rows, row_bytes] uint8 tensor."""
+    """Metadata (and optional MADV_RANDOM mmap) of one tensor in a safetensors shard."""
 
-    def __init__(self, path: str, name: str, row_bytes: int) -> None:
+    def __init__(self, path: str, name: str, row_bytes: int, use_mmap: bool = True) -> None:
         self.path = path
         offset, shape, self.dtype = _tensor_meta(path, name)
         self.rows = shape[0]
+        self.offset, self.row_bytes = offset, row_bytes
         nbytes = self.rows * row_bytes
         assert np.prod(shape) * {"U8": 1, "F16": 2}[self.dtype] == nbytes, (name, shape, row_bytes)
-        page = offset - offset % mmap.ALLOCATIONGRANULARITY
-        with open(path, "rb") as fh:
-            self._mm = mmap.mmap(fh.fileno(), nbytes + offset - page, prot=mmap.PROT_READ, offset=page)
+        self._mm: mmap.mmap | None = None
+        self.table: torch.Tensor | None = None
+        if use_mmap:
+            self.ensure_mmap()
+
+    def ensure_mmap(self) -> None:
+        if self.table is not None:
+            return
+        nbytes = self.rows * self.row_bytes
+        page = self.offset - self.offset % mmap.ALLOCATIONGRANULARITY
+        with open(self.path, "rb") as fh:
+            self._mm = mmap.mmap(
+                fh.fileno(), nbytes + self.offset - page, prot=mmap.PROT_READ, offset=page
+            )
         # Rows are hashed: readahead only drags in neighbours nobody asked for.
         self._mm.madvise(mmap.MADV_RANDOM)
-        arr = np.frombuffer(self._mm, dtype=np.uint8, count=nbytes, offset=offset - page)
-        self.table = torch.from_numpy(arr.reshape(self.rows, row_bytes))
-        self.offset, self.row_bytes = offset, row_bytes
-        _KEEP.setdefault(os.path.realpath(path), []).append((offset, offset + nbytes))
+        arr = np.frombuffer(self._mm, dtype=np.uint8, count=nbytes, offset=self.offset - page)
+        self.table = torch.from_numpy(arr.reshape(self.rows, self.row_bytes))
+        _KEEP.setdefault(os.path.realpath(self.path), []).append((self.offset, self.offset + nbytes))
 
     def read_range(self, lo: int, hi: int) -> torch.Tensor:
         """Rows [lo, hi) into anonymous host memory with plain reads, then drop them from the
@@ -117,7 +122,7 @@ class _ShardView:
         return out
 
     def pread_rows(self, rows: list[int]) -> torch.Tensor:
-        """Independent reference read (check mode), bypassing the mmap."""
+        """Independent reference read (check mode), bypassing mmap and cache."""
         out = torch.empty(len(rows), self.row_bytes, dtype=torch.uint8, device="cpu")
         with open(self.path, "rb", buffering=0) as fh:
             for i, r in enumerate(rows):
@@ -126,16 +131,16 @@ class _ShardView:
         return out
 
 
-# Byte ranges of the Engram tensors per shard: evict_loaded_shards() leaves them cached.
+# Byte ranges of mmap'd Engram tensors per shard: evict_loaded_shards() leaves them cached.
 _KEEP: dict[str, list[tuple[int, int]]] = {}
 _EVICTED = False
 
 
 def evict_loaded_shards(model_dir: str) -> None:
-    """Once per process, after load: drop every checkpoint byte outside the Engram tensors from
-    the page cache. Loading leaves the last ~35 GB of shards cached and they outlive the Engram
-    pages (see the module docstring). POSIX_FADV_DONTNEED only drops clean, unmapped pages, so
-    it cannot affect correctness. DSV41_ENGRAM_SSD_EVICT=0 disables it."""
+    """Once per process, after load: drop every checkpoint byte outside mmap'd Engram tensors
+    from the page cache. Loading leaves ~35 GB of shards cached that otherwise consume cgroup
+    memory headroom. POSIX_FADV_DONTNEED only drops clean, unmapped pages, so it cannot affect
+    correctness. DSV41_ENGRAM_SSD_EVICT=0 disables it."""
     global _EVICTED
     if _EVICTED or os.environ.get("DSV41_ENGRAM_SSD_EVICT", "1") != "1":
         return
@@ -163,14 +168,74 @@ def _evict(model_dir: str) -> None:
                 files += 1
             finally:
                 os.close(fd)
-    logger.info("Engram SSD: dropped the page cache of %d loaded checkpoint files outside the "
-                "Engram tables in %.2f s", files, time.perf_counter() - t0)
+    logger.info(
+        "Engram SSD: dropped the page cache of %d loaded checkpoint files outside mmap'd "
+        "Engram tables in %.2f s",
+        files,
+        time.perf_counter() - t0,
+    )
 
 
 _POOL: ThreadPoolExecutor | None = None
 _PREFETCH_POOL: ThreadPoolExecutor | None = None
-_NATIVE = None   # the engram_gather extension, False if disabled or unbuildable
+_NATIVE = None   # engram_gather.cpp extension, False if disabled or unbuildable
 _NATIVE_POOLS: dict[str, int] = {}
+_IO_EXT = None   # engram_io.cpp extension, False if unbuildable
+
+
+def _io_ext():
+    """Load engram_io.cpp (io_uring + O_DIRECT + CLOCK row cache + C++ n-gram hash)."""
+    global _IO_EXT
+    if _IO_EXT is None:
+        _IO_EXT = False
+        from torch.utils.cpp_extension import load
+
+        t0 = time.perf_counter()
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engram_io.cpp")
+        try:
+            _IO_EXT = load(
+                "dsv41_engram_io",
+                [src],
+                extra_cflags=["-O3", "-march=native"],
+            )
+            logger.info("Engram SSD: native io_uring/hash extension ready (%.1f s)", time.perf_counter() - t0)
+        except Exception as e:
+            logger.warning("Engram SSD: engram_io.cpp unavailable: %s", e)
+    return _IO_EXT
+
+
+def cpu_hash_available() -> bool:
+    return bool(_io_ext())
+
+
+def hash_spans_cpu(
+    token_arrays: list[torch.Tensor],
+    starts: list[int],
+    lengths: list[int],
+    token_map: torch.Tensor,
+    multipliers: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    pad_id: int,
+    dead_id: int,
+    image_sentinel_id: int,
+    out_hashes: torch.Tensor,
+) -> None:
+    ext = _io_ext()
+    assert ext, "engram_io extension unavailable for CPU hashing"
+    ext.hash_spans(
+        token_arrays,
+        starts,
+        lengths,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        pad_id,
+        dead_id,
+        image_sentinel_id,
+        out_hashes,
+    )
 
 
 def _native():
@@ -202,10 +267,8 @@ class _NativeJob:
 
     def __init__(self, pool: int, job: int) -> None:
         self.pool, self.job = pool, job
-
     def result(self) -> None:
         _native().wait(self.pool, self.job)
-
 
 def _native_block(n: int, threads: int) -> int:
     """Rows per claim: a few for decode-sized steps, ~16 claims per thread for prefill chunks."""
@@ -227,10 +290,52 @@ def _prefetch_pool(threads: int) -> ThreadPoolExecutor:
     return _PREFETCH_POOL
 
 
+def _compute_cache_bytes(
+    emb, layer_id: int, layer_hash_index: int | None, num_engram_layers: int
+) -> int:
+    """Compute asymmetric 128B CLOCK cache budget for one (rank, layer) table."""
+    if (per_table_mb := os.environ.get("DSV41_ENGRAM_SSD_CACHE_MB")) is not None:
+        return max(0, int(float(per_table_mb) * (1 << 20)))
+
+    total_gb = float(os.environ.get("DSV41_ENGRAM_SSD_CACHE_GB", "20"))
+    if total_gb <= 0:
+        return 0
+
+    tp_size = getattr(emb, "tp_size", 1)
+    is_tp1 = emb.head_start > 0
+    if tp_size <= 1:
+        rank_share = 1.0
+    elif tp_size == 2:
+        tp1_share = float(os.environ.get("DSV41_ENGRAM_SSD_CACHE_TP1_SHARE", "0.62"))
+        rank_share = tp1_share if is_tp1 else (1.0 - tp1_share)
+    else:
+        rank_share = 1.0 / tp_size
+
+    if num_engram_layers <= 1:
+        layer_share = 1.0
+    elif num_engram_layers == 2:
+        l1_share = float(os.environ.get("DSV41_ENGRAM_SSD_CACHE_L1_SHARE", "0.75"))
+        is_first = (layer_hash_index == 0) if layer_hash_index is not None else (layer_id == 1)
+        layer_share = l1_share if is_first else (1.0 - l1_share)
+    else:
+        layer_share = 1.0 / num_engram_layers
+
+    return max(0, int(total_gb * (1 << 30) * rank_share * layer_share))
+
+
 class SsdEngramTable:
     """One Engram layer's int4 table on SSD, for the heads this rank owns."""
 
-    def __init__(self, emb, layer_id: int, max_tokens: int, device: torch.device, model_dir: str | None = None) -> None:
+    def __init__(
+        self,
+        emb,
+        layer_id: int,
+        max_tokens: int,
+        device: torch.device,
+        model_dir: str | None = None,
+        layer_hash_index: int | None = None,
+        num_engram_layers: int = 2,
+    ) -> None:
         if model_dir is None:
             from vllm.config import get_current_vllm_config
 
@@ -241,12 +346,37 @@ class SsdEngramTable:
         self.emb = emb
         self.layer_id = layer_id
         self.dim, self.block = emb.dim, emb.block_size
-        self.w = _ShardView(os.path.join(model_dir, weight_map[f"{prefix}.weight"]), f"{prefix}.weight", self.dim // 2)
-        self.s = _ShardView(os.path.join(model_dir, weight_map[f"{prefix}.scale"]), f"{prefix}.scale",
-                            2 * (self.dim // self.block))
+        self.local_heads = emb.part_n_hash_cols
+        self.total_heads = getattr(emb, "n_hash_cols", emb.head_start + self.local_heads)
+
+        io_mode = os.environ.get("DSV41_ENGRAM_SSD_IO", "iouring").strip().lower()
+        want_iouring = io_mode == "iouring"
+        io_ext = _io_ext() if want_iouring else False
+        if want_iouring and io_ext and not io_ext.probe_io_uring():
+            logger.warning(
+                "Engram layer %d: io_uring_setup blocked (pass --security-opt seccomp=unconfined); "
+                "falling back to mmap backend",
+                layer_id,
+            )
+            want_iouring = False
+        elif want_iouring and not io_ext:
+            want_iouring = False
+
+        self.w = _ShardView(
+            os.path.join(model_dir, weight_map[f"{prefix}.weight"]),
+            f"{prefix}.weight",
+            self.dim // 2,
+            use_mmap=not want_iouring,
+        )
+        self.s = _ShardView(
+            os.path.join(model_dir, weight_map[f"{prefix}.scale"]),
+            f"{prefix}.scale",
+            2 * (self.dim // self.block),
+            use_mmap=not want_iouring,
+        )
         assert self.w.dtype == "U8" and self.s.dtype == "F16", "DSV41_ENGRAM_SSD serves int4 Engram tables only"
         assert self.w.rows == self.s.rows >= emb.vocab_end_idx, (self.w.rows, emb.vocab_end_idx)
-        self.local_heads = emb.part_n_hash_cols
+
         max_rows = max_tokens * self.local_heads
         pin = {"dtype": torch.uint8, "device": "cpu", "pin_memory": True}
         self.w_host = torch.empty(max_rows, self.w.row_bytes, **pin)
@@ -264,20 +394,103 @@ class SsdEngramTable:
         self._pf_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
         self.check = engram_ssd_check_enabled()
         self.model_dir = model_dir
-        _native()   # build now, not on the first request
+
         # DSV41_ENGRAM_SSD_RESIDENT_SCALES=1: this rank's fp16 scales (1/9 of the table) live in
         # host RAM, so a cold row costs one SSD read instead of two.
         self.s_res: torch.Tensor | None = None
         if os.environ.get("DSV41_ENGRAM_SSD_RESIDENT_SCALES", "0") == "1":
             t0 = time.perf_counter()
             self.s_res = self.s.read_range(emb.vocab_start_idx, emb.vocab_end_idx)
-            logger.info("Engram layer %d: %.2f GiB of scales resident in host RAM (%.1f s)",
-                        layer_id, self.s_res.nbytes / 2**30, time.perf_counter() - t0)
-        logger.info(
-            "Engram layer %d on SSD: rows [%d, %d) of %s, %d local heads, staging %d rows (%.1f MiB pinned)",
-            layer_id, emb.vocab_start_idx, emb.vocab_end_idx, os.path.basename(self.w.path),
-            self.local_heads, max_rows, (self.w_host.nbytes + self.s_host.nbytes) / 2**20,
-        )
+            logger.info(
+                "Engram layer %d: %.2f GiB of scales resident in host RAM (%.1f s)",
+                layer_id,
+                self.s_res.nbytes / 2**30,
+                time.perf_counter() - t0,
+            )
+
+        self._io_handle: int | None = None
+        if want_iouring:
+            cache_bytes = _compute_cache_bytes(emb, layer_id, layer_hash_index, num_engram_layers)
+            qd = int(os.environ.get("DSV41_ENGRAM_SSD_QD", "128"))
+            spin_us = int(os.environ.get("DSV41_ENGRAM_SSD_SPIN_US", "40000"))
+            is_primary = (emb.head_start == 0) and (
+                layer_hash_index == 0 if layer_hash_index is not None else layer_id == 1
+            )
+            keepalive_ms = int(os.environ.get("DSV41_ENGRAM_SSD_KEEPALIVE_MS", "5")) if is_primary else 0
+            use_direct = os.environ.get("DSV41_ENGRAM_SSD_DIRECT", "1") == "1"
+            try:
+                self._io_handle = io_ext.create_table(
+                    self.w.path,
+                    self.w.offset,
+                    self.w.row_bytes,
+                    self.w.rows,
+                    self.s.path,
+                    self.s.offset,
+                    self.s.row_bytes,
+                    self.s.rows,
+                    self.s_res,
+                    emb.head_start,
+                    self.local_heads,
+                    self.total_heads,
+                    emb.vocab_start_idx,
+                    emb.vocab_end_idx,
+                    cache_bytes,
+                    qd,
+                    spin_us,
+                    keepalive_ms,
+                    use_direct,
+                )
+                st = io_ext.table_stats(self._io_handle)
+                logger.info(
+                    "Engram layer %d io_uring backend: rows [%d, %d) of %s, %d local heads, "
+                    "CLOCK cache %.2f GiB (%.2fM rows = %.1f%%), QD=%d, direct=%d, fixed_buf=%d, "
+                    "fixed_files=%d, spin=%d us, keepalive=%d ms",
+                    layer_id,
+                    emb.vocab_start_idx,
+                    emb.vocab_end_idx,
+                    os.path.basename(self.w.path),
+                    self.local_heads,
+                    st["cache_bytes"] / 2**30,
+                    st["cache_rows_cap"] / 1e6,
+                    100.0 * st["cache_rows_cap"] / max(1, emb.vocab_end_idx - emb.vocab_start_idx),
+                    qd,
+                    st["direct_io"],
+                    st["fixed_buf"],
+                    st["fixed_files"],
+                    spin_us,
+                    keepalive_ms,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Engram layer %d: io_uring init failed (%s); falling back to mmap backend",
+                    layer_id,
+                    e,
+                )
+                self._io_handle = None
+                self.w.ensure_mmap()
+                if self.s_res is None:
+                    self.s.ensure_mmap()
+
+        if self._io_handle is None:
+            self.w.ensure_mmap()
+            if self.s_res is None:
+                self.s.ensure_mmap()
+            _native()  # build now, not on the first request
+            logger.info(
+                "Engram layer %d mmap backend: rows [%d, %d) of %s, %d local heads, staging %d rows (%.1f MiB pinned)",
+                layer_id,
+                emb.vocab_start_idx,
+                emb.vocab_end_idx,
+                os.path.basename(self.w.path),
+                self.local_heads,
+                max_rows,
+                (self.w_host.nbytes + self.s_host.nbytes) / 2**20,
+            )
+
+    def io_stats(self) -> dict[str, int] | None:
+        if self._io_handle is None:
+            return None
+        return _io_ext().table_stats(self._io_handle)
 
     def _scale_ids(self, idx: torch.Tensor) -> torch.Tensor:
         """Table row ids -> rows of the scale source: the file (global ids) or s_res (local)."""
@@ -290,17 +503,23 @@ class SsdEngramTable:
         return self.s.table if self.s_res is None else self.s_res
 
     def _submit(self, idx: torch.Tensor, n: int) -> list:
-        """Start w_host[:n] / s_host[:n] = the table rows idx (int64 CPU) on the shared pool.
-        Cold rows are page faults served one at a time per thread, so cold reads want many
-        chunks; warm ones want few, as each chunk costs a pool round trip."""
+        """Legacy mmap gather path."""
         sidx, stab = self._scale_ids(idx), self._scale_table
         if _native():
             pool = _native_pool("step", self.threads)
-            job = _native().start(pool, self.w.table, idx, self.w_host, stab, sidx, self.s_host,
-                                  _native_block(n, self.threads), False)
+            job = _native().start(
+                pool,
+                self.w.table,
+                idx,
+                self.w_host,
+                stab,
+                sidx,
+                self.s_host,
+                _native_block(n, self.threads),
+                False,
+            )
             return [_NativeJob(pool, job)]
         if n <= self.inline_rows:
-            # Warm rows cost ~100 ns each; a pool round trip costs more than the gather.
             torch.index_select(self.w.table, 0, idx, out=self.w_host[:n])
             torch.index_select(stab, 0, sidx, out=self.s_host[:n])
             return []
@@ -314,22 +533,27 @@ class SsdEngramTable:
         return [_pool(self.threads).submit(work, lo) for lo in range(0, n, chunk)]
 
     def prefetch(self, hashes: torch.Tensor) -> int:
-        """Fault in, without waiting, the rows a later step will read (hashes: [T, n_hash_cols]
-        int32 CPU, prompt tokens past this step), so that step's gather finds them in the page
-        cache. The copies land in a scratch buffer nobody reads. Returns the rows submitted."""
+        """Warm the cache with rows a later prefill chunk will read (hashes: [T, n_hash_cols]
+        int32 CPU). Returns the owned rows submitted."""
+        if self._io_handle is not None:
+            if hashes.shape[0] == 0:
+                return 0
+            return int(_io_ext().start_prefetch(self._io_handle, hashes))
+
         emb = self.emb
-        local = hashes[:, emb.head_start: emb.head_start + self.local_heads].reshape(-1)
+        local = hashes[:, emb.head_start : emb.head_start + self.local_heads].reshape(-1)
         idx = local[(local >= emb.vocab_start_idx) & (local < emb.vocab_end_idx)].to(torch.int64)
         n = idx.numel()
         if n == 0:
             return 0
         if self._pf_scratch is None or self._pf_scratch[0].shape[0] < n:
-            self._pf_scratch = (torch.empty(n, self.w.row_bytes, dtype=torch.uint8, device="cpu"),
-                                torch.empty(n, self.s.row_bytes, dtype=torch.uint8, device="cpu"))
+            self._pf_scratch = (
+                torch.empty(n, self.w.row_bytes, dtype=torch.uint8, device="cpu"),
+                torch.empty(n, self.s.row_bytes, dtype=torch.uint8, device="cpu"),
+            )
         w_out, s_out = self._pf_scratch
         scales = self.s_res is None
         if _native():
-            # Nobody waits on a prefetch: the job owns its tensors and is freed when done.
             pool = _native_pool("prefetch", self.pf_threads)
             block = _native_block(n, self.pf_threads)
             if scales:
@@ -354,28 +578,47 @@ class SsdEngramTable:
         """hashes: [T, n_hash_cols] int32 CPU (this layer). Starts the row gather; finish()
         completes it. Layers start before any finishes, so their reads overlap; lazy=True
         leaves the reads to begin() (or finish())."""
-        emb = self.emb
         t = hashes.shape[0]
         n = t * self.local_heads
         if n == 0:
             return None
-        local = hashes[:, emb.head_start: emb.head_start + self.local_heads].to(torch.int64)
+        evict_loaded_shards(self.model_dir)
+        # Host staging is reused every step: the previous step's copies must be done reading it.
+        self._copied.synchronize()
+
+        if self._io_handle is not None:
+            seq = (
+                None
+                if lazy
+                else _io_ext().start_gather(
+                    self._io_handle, hashes, self.w_host, self.s_host, self.ids_host
+                )
+            )
+            return ["io", t, n, hashes, seq]
+
+        emb = self.emb
+        local = hashes[:, emb.head_start : emb.head_start + self.local_heads].to(torch.int64)
         if (pad := self.local_heads - local.shape[1]) > 0:
             local = torch.nn.functional.pad(local, (0, pad), value=-1)
         rows = local.reshape(-1)
         owned = (rows >= emb.vocab_start_idx) & (rows < emb.vocab_end_idx)
-        idx = torch.where(owned, rows, 0)   # file rows are global ids
-        evict_loaded_shards(self.model_dir)
-        # Host staging is reused every step: the previous step's copies must be done reading it.
-        self._copied.synchronize()
-        return [t, n, rows, owned, idx, None if lazy else self._submit(idx, n)]
+        idx = torch.where(owned, rows, 0)  # file rows are global ids
+        return ["mmap", t, n, rows, owned, idx, None if lazy else self._submit(idx, n)]
 
     def begin(self, state: list | None) -> None:
         """Submit a lazy start()'s reads (no-op once submitted)."""
-        if state is not None and state[5] is None:
-            state[5] = self._submit(state[4], state[1])
+        if state is None:
+            return
+        if state[0] == "io":
+            if state[4] is None:
+                state[4] = _io_ext().start_gather(
+                    self._io_handle, state[3], self.w_host, self.s_host, self.ids_host
+                )
+        else:
+            if state[6] is None:
+                state[6] = self._submit(state[5], state[2])
 
-    def finish(self, state: tuple | None, staged_rows: torch.Tensor) -> None:
+    def finish(self, state: list | None, staged_rows: torch.Tensor) -> None:
         """Fills staged_rows[:T] on the current stream with exactly what the stock lookup writes."""
         from vllm.models.deepseek_v41.common.engram import _engram_lookup_int4_kernel
         from vllm.triton_utils import triton
@@ -383,13 +626,22 @@ class SsdEngramTable:
         if state is None:
             return
         self.begin(state)
-        t, n, rows, owned, _, futs = state
-        for fut in futs:
-            fut.result()
-        # Compact ids: row i of the staged table is token i // LH, head i % LH; -1 = not owned,
-        # which the kernel masks to the same zero row as the stock path.
-        ids = self.ids_host[:n]
-        torch.where(owned, torch.arange(n, dtype=torch.int32, device="cpu"), torch.full((), -1, dtype=torch.int32, device="cpu"), out=ids)
+        if state[0] == "io":
+            _, t, n, hashes, seq = state
+            _io_ext().wait_gather(self._io_handle, seq)
+            ids = self.ids_host[:n]
+        else:
+            _, t, n, rows, owned, _, futs = state
+            for fut in futs:
+                fut.result()
+            ids = self.ids_host[:n]
+            torch.where(
+                owned,
+                torch.arange(n, dtype=torch.int32, device="cpu"),
+                torch.full((), -1, dtype=torch.int32, device="cpu"),
+                out=ids,
+            )
+
         self.w_dev[:n].copy_(self.w_host[:n], non_blocking=True)
         self.s_dev[:n].copy_(self.s_host[:n], non_blocking=True)
         self.ids_dev[:n].copy_(ids, non_blocking=True)
@@ -398,12 +650,31 @@ class SsdEngramTable:
         assert out.is_contiguous() and out.shape[1:] == (self.local_heads, self.dim)
         grid = min(triton.cdiv(n, 16), self.emb._num_sms)
         _engram_lookup_int4_kernel[(grid,)](
-            self.w_dev, self.s_dev.view(torch.float16), self.ids_dev[:n].view(t, self.local_heads), out,
-            0, n, n, self.local_heads, 1,
-            HEAD_START=0, LOCAL_HEADS=self.local_heads, TOTAL_HEADS=self.local_heads, DIM=self.dim,
-            QUANT_BLOCK=self.block, BLOCK_R=16, GRID=grid,
+            self.w_dev,
+            self.s_dev.view(torch.float16),
+            self.ids_dev[:n].view(t, self.local_heads),
+            out,
+            0,
+            n,
+            n,
+            self.local_heads,
+            1,
+            HEAD_START=0,
+            LOCAL_HEADS=self.local_heads,
+            TOTAL_HEADS=self.local_heads,
+            DIM=self.dim,
+            QUANT_BLOCK=self.block,
+            BLOCK_R=16,
+            GRID=grid,
         )
         if self.check:
+            if state[0] == "io":
+                emb = self.emb
+                local = hashes[:, emb.head_start : emb.head_start + self.local_heads].to(torch.int64)
+                if (pad := self.local_heads - local.shape[1]) > 0:
+                    local = torch.nn.functional.pad(local, (0, pad), value=-1)
+                rows = local.reshape(-1)
+                owned = (rows >= emb.vocab_start_idx) & (rows < emb.vocab_end_idx)
             self._check(rows, owned, out)
 
     def prestage(self, hashes: torch.Tensor, staged_rows: torch.Tensor) -> None:

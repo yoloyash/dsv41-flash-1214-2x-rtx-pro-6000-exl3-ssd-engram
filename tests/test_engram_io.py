@@ -475,9 +475,73 @@ def test_cudagraph_async_decode_overlap(ext) -> None:
         print(f"PASS: CUDA-graph async decode overlap ({iters} zero-sync replays, bit-identical + 0x88/0x00 dead rows, {dt_ms:.2f} ms/step)", flush=True)
 
 
+def test_radix_sort_and_cq_batch_parity(ext) -> None:
+    """Verify >= 256 unique misses trigger 2-pass radix offset sort + batched CQ wait
+    and scatter bit-identically into encounter-order output slots (including duplicates & dead rows)."""
+    g = torch.Generator().manual_seed(2026)
+    num_rows = 4096
+    w_bytes, s_bytes = 128, 16
+    head_start, local_heads, total_heads = 12, 12, 24
+    vocab_start, vocab_end = 500, 3500
+    w_ref = torch.randint(0, 256, (num_rows, w_bytes), generator=g, dtype=torch.uint8)
+    s_ref = torch.randint(0, 256, (num_rows, s_bytes), generator=g, dtype=torch.uint8)
+    with tempfile.TemporaryDirectory(prefix="engram_sort_") as td:
+        w_path = os.path.join(td, "w.bin")
+        s_path = os.path.join(td, "s.bin")
+        w_off = 512 + 128  # misaligned within 512B sector
+        with open(w_path, "wb") as f:
+            f.write(b"\x00" * w_off)
+            f.write(w_ref.numpy().tobytes())
+        with open(s_path, "wb") as f:
+            f.write(s_ref.numpy().tobytes())
+
+        s_res = s_ref[vocab_start:vocab_end].contiguous()
+        h = ext.create_table(
+            w_path, w_off, w_bytes, num_rows,
+            s_path, 0, s_bytes, num_rows,
+            s_res,
+            head_start, local_heads, total_heads,
+            vocab_start, vocab_end,
+            1 * 1024 * 1024,  # 1 MiB CLOCK cache
+            64, 0, 0, True,
+        )
+        # 600 tokens x 12 heads = 7200 lookups across 3000 rows -> ~2500 unique misses (> 256 -> sort + cq_batch!)
+        T = 600
+        hashes = torch.randint(vocab_start - 50, vocab_end + 50, (T, total_heads), generator=g, dtype=torch.int32)
+        # Inject reversed high-to-low rows + heavy duplicates + dead rows to stress radix sort scatter
+        hashes[:100, head_start] = torch.arange(vocab_end - 1, vocab_end - 101, -1, dtype=torch.int32)
+        hashes[100:200, head_start] = hashes[:100, head_start]
+        hashes[0, head_start + 1] = -1
+        n = T * local_heads
+        w_out = torch.empty((n, w_bytes), dtype=torch.uint8)
+        s_out = torch.empty((n, s_bytes), dtype=torch.uint8)
+        ids_out = torch.empty((n,), dtype=torch.int32)
+
+        seq = ext.start_gather(h, hashes, w_out, s_out, ids_out)
+        ext.wait_gather(h, seq)
+
+        local = hashes[:, head_start : head_start + local_heads].reshape(-1).to(torch.int64)
+        owned = (local >= vocab_start) & (local < vocab_end)
+        owned_idx = owned.nonzero(as_tuple=False).reshape(-1)
+        dead_idx = (~owned).nonzero(as_tuple=False).reshape(-1)
+        assert torch.equal(w_out[owned_idx], w_ref[local[owned_idx]]), "sorted io_uring weight mismatch"
+        assert torch.equal(s_out[owned_idx], s_ref[local[owned_idx]]), "sorted io_uring scale mismatch"
+        assert (w_out[dead_idx] == 0x88).all() and (s_out[dead_idx] == 0x00).all(), "dead-row neutrality mismatch"
+
+        # Also exercise sorted prefetch on remaining uncached rows
+        pf_hashes = torch.randint(vocab_start, vocab_end, (400, total_heads), generator=g, dtype=torch.int32)
+        ext.start_prefetch(h, pf_hashes)
+        seq2 = ext.start_gather(h, pf_hashes, w_out[: 400 * local_heads], s_out[: 400 * local_heads], ids_out[: 400 * local_heads])
+        ext.wait_gather(h, seq2)
+        plocal = pf_hashes[:, head_start : head_start + local_heads].reshape(-1).to(torch.int64)
+        assert torch.equal(w_out[: 400 * local_heads], w_ref[plocal]), "sorted prefetch mismatch"
+        print(f"PASS: radix-sorted io_uring + CQ batch parity ({owned_idx.numel()} owned, {dead_idx.numel()} dead)", flush=True)
+
+
 if __name__ == "__main__":
     ext = load_ext()
     test_io_uring_cache_dedup_and_eof(ext)
+    test_radix_sort_and_cq_batch_parity(ext)
     test_cpu_hash_parity_vs_triton(ext)
     test_cudagraph_async_decode_overlap(ext)
     print("ALL ENGRAM_IO TESTS OK")

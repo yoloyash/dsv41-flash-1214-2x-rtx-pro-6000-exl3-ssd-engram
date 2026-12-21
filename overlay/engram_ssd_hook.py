@@ -1058,10 +1058,31 @@ def _patch_model_state(m) -> None:
     _say(f"patched nvidia.model_state (REPLAY_SKIP={getattr(m, 'REPLAY_SKIP', None)})")
 
 
+def _patch_dspark_speculator(m) -> None:
+    import sampled_n216
+
+    if not sampled_n216.sampled_n216_enabled():
+        return
+    cls = m.DSparkSpeculator
+    if getattr(cls, "_sampled_n216_deferred", False):
+        return
+    cls._sampled_n216_deferred = True
+    orig_init = cls.__init__
+
+    def _init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        try:
+            sampled_n216.install_after_speculator_init(self)
+        except Exception as ex:
+            _say(f"sampled_n216 install failed (ignored): {ex!r}")
+
+    cls.__init__ = _init
+
 _TARGETS = {
     "vllm.models.deepseek_v41.common.engram": _patch_engram,
     "vllm.models.deepseek_v41.nvidia.model": _patch_model,
     "vllm.models.deepseek_v41.nvidia.model_state": _patch_model_state,
+    "vllm.v1.worker.gpu.spec_decode.dspark.speculator": _patch_dspark_speculator,
 }
 
 

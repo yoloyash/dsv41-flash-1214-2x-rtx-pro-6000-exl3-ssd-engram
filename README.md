@@ -72,6 +72,15 @@ Hardware: **2× RTX PRO 6000 Blackwell Workstation Edition (96 GB, capped at 450
 - **4× 255K concurrent needles (`1,020,219` total prompt tokens)**: **4/4 PASS** in **54.66 s (`18,666 tok/s` agg)**, peak VRAM **96,954 / 97,887 MiB** (933 MiB free/GPU), `anon=109.7 GiB`, `cg=111.6 GiB`.
 - **Decode & prefill Engram telemetry**: across 100% of 1-stream and 4-stream decode steps (`mean tokens 6.0–43.8`), `hash+sync` p50 is **0.13 ms** (p99 **0.14–0.28 ms**) and `row gather+stage` p50 is **0.03 ms** (p99 **0.04–0.07 ms**); steady-state 16K prefill Layer 1 & Layer 14 deferred wait p50 is **0.07–0.08 ms**.
 
+## Shared workstation & systemd notes
+
+- **Running alongside heavy host workloads (builds, IDEs, emulators):** The default 26 GiB CLOCK cache is pre-faulted anonymous RAM (~110 GiB total container RSS) and cannot be reclaimed by Linux like OS page cache. On a shared 128 GB workstation, override:
+  ```bash
+  ENGRAM_SSD_CACHE_GB=8 ENGRAM_SSD_CACHE_L1_SHARE=0.55 CONTAINER_MEM=104g ./serve/serve-ssd.sh
+  ```
+  Because 128-byte rows are 32× denser than 4 KiB pages, 8 GiB still holds ~65M unique n-grams (well above typical multi-day coding/chat working sets) while returning ~18 GiB of host RAM with negligible impact on decode or normal prefill.
+- **Running under `systemd`:** Use `Restart=always` (with `StartLimitBurst=3` / `StartLimitIntervalSec=3600`) rather than `Restart=on-failure`. If a worker dies (e.g., OOM), vLLM's `APIServer` catches `EngineDeadError` and can exit with status `0`, which `on-failure` will not restart.
+
 ## Repo layout
 
 - `overlay/engram_ssd_hook.py`, `overlay/zz_engram_ssd.pth` — `.pth` runtime hook patching `engram.py`, `model.py`, and `model_state.py` (CPU prefill hashing, zero-sync CUDA-graph async decode, `n133` packed P2P prefill overlap)

@@ -79,14 +79,16 @@ def install_after_speculator_init(spec) -> None:
 
     def _dft_with_conf(self, desc):
         out = prev_dft(self, desc)
+        st = h216.ST.step
         if (
             _STOCK_HAS_CONF
+            and st is not None
+            and st.get("arm") != "N"
             and not h219.ST.vp_step
             and h216.ST.enabled
             and h216.ST.cur_slots is not None
         ):
             h216.ST.fresh[h216.ST.cur_slots] = True
         return out
-
     dfc.DFlashCudaGraphManager.run_fullgraph = _dft_with_conf
     _say("enabled n216 dead-draft MoE skipping for sampled (T > 0) decode (0 extra graphs/VRAM)")
